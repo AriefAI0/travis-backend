@@ -350,6 +350,8 @@ describe("video.service", () => {
       startEpochMs: 1_760_000_320_000,
       endEpochMs: 1_760_000_350_000,
       eventMarkers: [],
+      contentType: null,
+      uploadStatus: "ready",
       thumbnailKey: null,
     });
 
@@ -418,6 +420,8 @@ describe("video.service", () => {
       startEpochMs: 1_760_000_120_000,
       endEpochMs: null,
       eventMarkers: [],
+      contentType: null,
+      uploadStatus: "ready",
       thumbnailKey: null,
     });
 

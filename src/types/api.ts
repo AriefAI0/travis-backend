@@ -1144,6 +1144,7 @@ export const createUploadedResultSchema = z
     resultClass: z.enum(["normal", "anomaly"]).default("normal"),
     remarks: optionalText,
     payload: z.unknown(),
+    customValues: z.record(z.string(), z.unknown()).optional(),
     clips: z.array(uploadedClipSchema).max(10).default([]),
     images: z.array(uploadedImageSchema).max(50).default([]),
   })

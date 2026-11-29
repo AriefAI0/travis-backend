@@ -78,6 +78,9 @@ export type VideoClipPlayback = {
   eventMarkers: ClipEventMarker[];
   // object key of the clip's card still; null until the still job has run
   thumbnailKey: string | null;
+  // uploaded clips only: playback type and lifecycle flag
+  contentType: string | null;
+  uploadStatus: "pending" | "ready" | "failed";
 };
 
 export type ProjectSessionRecording = {

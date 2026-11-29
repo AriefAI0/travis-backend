@@ -14,6 +14,9 @@ export type VideoClipPlaybackRow = {
   endOffsetMs: number | null;
   // Object key of the clip's card still; null until the still job has run.
   thumbnailKey: string | null;
+  // uploaded clips only: playback type and lifecycle flag
+  contentType: string | null;
+  uploadStatus: "pending" | "ready" | "failed";
 };
 
 export const createVideoClipRecord = async (
@@ -106,6 +109,8 @@ export const findVideoClipPlaybackRowById = async (
       startOffsetMs: videoClip.startOffsetMs,
       endOffsetMs: videoClip.endOffsetMs,
       thumbnailKey: videoClip.thumbnailKey,
+      contentType: videoClip.contentType,
+      uploadStatus: videoClip.uploadStatus,
     })
     .from(videoClip)
     .leftJoin(
@@ -134,6 +139,8 @@ export const listVideoClipPlaybackRowsByResultIds = async (
       startOffsetMs: videoClip.startOffsetMs,
       endOffsetMs: videoClip.endOffsetMs,
       thumbnailKey: videoClip.thumbnailKey,
+      contentType: videoClip.contentType,
+      uploadStatus: videoClip.uploadStatus,
     })
     .from(videoClip)
     .leftJoin(

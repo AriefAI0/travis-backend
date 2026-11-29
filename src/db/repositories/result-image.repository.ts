@@ -66,6 +66,25 @@ export const listResultImageRecordsByResultIds = async (
   });
 };
 
+// sidebar pending flag: which results still have an unfinished image upload
+export const listPendingImageResultIds = async (
+  resultIds: number[],
+  database: DbOrTx = db,
+): Promise<number[]> => {
+  if (resultIds.length === 0) {
+    return [];
+  }
+
+  const rows = await database
+    .selectDistinct({ resultId: resultImage.resultId })
+    .from(resultImage)
+    .where(
+      and(inArray(resultImage.resultId, resultIds), eq(resultImage.status, "pending")),
+    );
+
+  return rows.map((row) => row.resultId);
+};
+
 export const updateResultImageById = async (
   imageId: number,
   data: Partial<typeof resultImage.$inferInsert>,

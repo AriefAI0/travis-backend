@@ -64,6 +64,7 @@ export type CreateUploadedResultInput = {
   resultClass: "normal" | "anomaly";
   remarks?: string | null;
   payload: unknown;
+  customValues?: Record<string, unknown>;
   clips: UploadedFileInput[];
   images: UploadedFileInput[];
 };
@@ -141,6 +142,7 @@ export const createUploadedResult = async (
         inspectionFormId: form.inspectionFormId,
         displayNumber: (ordinal ?? 0) + 1,
         remarks: input.remarks?.trim() || null,
+        customValues: input.customValues ?? null,
       },
       tx,
     );
@@ -300,7 +302,18 @@ export const finalizeUploadedClip = async (
     if (parts.length === 0) {
       throw new AppError(400, "validation_error", "parts are required for a multipart clip");
     }
-    await completeMultipart(leaf.bucket, leaf.key, clip.multipartUploadId, parts);
+    // resume may send only the missing parts: merge with what MinIO already holds
+    const listed = await listMultipartParts(leaf.bucket, leaf.key, clip.multipartUploadId).catch(
+      () => [],
+    );
+    const merged = new Map(listed.map((part) => [part.part, part.etag]));
+    for (const part of parts) merged.set(part.partNumber, part.etag);
+    await completeMultipart(
+      leaf.bucket,
+      leaf.key,
+      clip.multipartUploadId,
+      Array.from(merged, ([partNumber, etag]) => ({ partNumber, etag: etag ?? "" })),
+    );
   }
 
   const stat = await minio.statObject(leaf.bucket, leaf.key).catch(() => null);
@@ -444,6 +457,8 @@ export const getUploadedResultState = async (
         clipId: clip.clipId,
         fileName,
         uploadId: clip.multipartUploadId,
+        partSize,
+        fileSizeBytes: clip.fileSizeBytes ?? 0,
         parts: await Promise.all(
           missing.map(async (partNumber) => ({
             partNumber,
@@ -463,6 +478,7 @@ export const getUploadedResultState = async (
       kind: "clip",
       clipId: clip.clipId,
       fileName,
+      mode: "single",
       url: await mintPutUrl(leaf.bucket, leaf.key),
       expiresAt: putExpiresAt(),
     });
