@@ -11,7 +11,11 @@ import { AppError } from "../../lib/error";
 import { log } from "../../lib/logger";
 import type { DbOrTx } from "../client";
 import { mergeClip } from "../../features/recording/jobs/remux";
+import { minio } from "../../lib/minio_storage/clients";
 import { mintDownloadUrl } from "../../lib/minio_storage/mint";
+import { uploadedClipObjectKey } from "../../lib/minio_storage/paths";
+import type { videoClip } from "../schema";
+import { findVideoClipById } from "../repositories/video-clip.repository";
 import {
   findClipExportByClipId,
   findClipExportById,
@@ -22,14 +26,36 @@ import {
   type ClipExportRow,
 } from "../repositories/clip-export.repository";
 
+export type VideoClipRow = typeof videoClip.$inferSelect;
+
 export type ClipExportDeps = {
   mergeClip: typeof mergeClip;
   scratchRoot: (jobId: number) => string;
+  // uploaded clips are already one object; copying beats re-merging segments
+  copyUploaded: (clip: VideoClipRow) => Promise<{ key: string; sizeBytes: number }>;
+};
+
+// flow: source object > exports copy under the same stem
+const copyUploadedClip = async (clip: VideoClipRow) => {
+  const source = uploadedClipObjectKey(
+    clip.storageStem ?? "",
+    clip.clipId,
+    clip.contentType ?? "",
+  );
+  if (!source) throw new AppError(409, "clip_not_ready", "uploaded clip has no stored object");
+  const extension = source.split(".").pop() ?? "mp4";
+  const key = `${clip.storageStem}/exports/clip-${clip.clipId}.${extension}`;
+  const stream = await minio.getObject(env.BUCKET_MEDIA, source);
+  await minio.putObject(env.BUCKET_MEDIA, key, stream, clip.fileSizeBytes ?? undefined, {
+    "Content-Type": clip.contentType ?? "video/mp4",
+  });
+  return { key, sizeBytes: clip.fileSizeBytes ?? 0 };
 };
 
 const defaultDeps: ClipExportDeps = {
   mergeClip,
   scratchRoot: (jobId) => path.join(os.tmpdir(), "travis-clip-export", String(jobId)),
+  copyUploaded: copyUploadedClip,
 };
 
 export const clipExportDeps: ClipExportDeps = { ...defaultDeps };
@@ -55,6 +81,17 @@ export const runClipExport = async (
 
   const scratch = clipExportDeps.scratchRoot(jobId);
   try {
+    const clip = await findVideoClipById(job.clipId, database);
+    // uploaded masters skip remux entirely: copy the object and mark ready
+    if (clip?.sourceKind === "uploaded") {
+      const copied = await clipExportDeps.copyUploaded(clip);
+      const filename = copied.key.split("/").pop() ?? `clip-${job.clipId}.mp4`;
+      return await markClipExportReady(
+        jobId,
+        { objectKey: copied.key, filename, sizeBytes: copied.sizeBytes },
+        database,
+      );
+    }
     const result = await clipExportDeps.mergeClip(job.clipId, scratch);
     if (result.status === "ok" && result.key) {
       const filename = result.key.split("/").pop() ?? `clip-${job.clipId}.mkv`;

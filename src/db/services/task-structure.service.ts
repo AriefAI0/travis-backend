@@ -9,7 +9,7 @@ import { AppError, notFound } from "../../lib/error";
 import type { Caller } from "../../lib/caller";
 import type { StructureLevel } from "../../lib/auth/permissions";
 import { removeMediaKeys, removeMediaPrefix } from "../../lib/minio_storage/cleanup";
-import { imageEvidenceLeaves } from "../../lib/minio_storage/paths";
+import { imageEvidenceLeaves, uploadedClipObjectKey } from "../../lib/minio_storage/paths";
 import { db, type DbOrTx } from "../client";
 import { findProjectById, findProjectByIdInternal } from "../repositories/project.repository";
 import { writeAudit, type AuditAction } from "./audit.service";
@@ -795,6 +795,8 @@ type SelectionFacts = {
   thumbnailKeys: string[];
   // directories an ingest wrote into: segments, poster and evidence images
   ingestPrefixes: string[];
+  // the object an uploaded clip owns; live clips live under an ingest prefix
+  clipObjectKeys: string[];
 };
 
 // flow: resolved ids > results > clips + images + ingests > counts, keys, block flag
@@ -842,6 +844,12 @@ const collectSelectionFacts = async (
     return row.hasAnnotated ? [leaves.raw.key, leaves.annotated.key] : [leaves.raw.key];
   });
 
+  // uploaded clips store one object each; live ones are covered by the prefix
+  const clipObjectKeys = clips.flatMap((clip) => {
+    const key = uploadedClipObjectKey(clip.storageStem ?? "", clip.clipId, clip.contentType ?? "");
+    return key ? [key] : [];
+  });
+
   return {
     preview: {
       children: totalIds(resolved.all) - totalIds(resolved.selected),
@@ -861,6 +869,7 @@ const collectSelectionFacts = async (
       .map((clip) => clip.thumbnailKey)
       .filter((key): key is string => key !== null && key.length > 0),
     ingestPrefixes: ingestRows.map((row) => row.keyPrefix),
+    clipObjectKeys,
   };
 };
 
@@ -993,7 +1002,7 @@ export const deleteTaskStructureSelection = async (
 
   // The rows are already gone, so a storage error logs and the delete still wins.
   for (const prefix of facts.ingestPrefixes) await removeMediaPrefix(prefix);
-  await removeMediaKeys([...facts.imageKeys, ...facts.thumbnailKeys]);
+  await removeMediaKeys([...facts.imageKeys, ...facts.thumbnailKeys, ...facts.clipObjectKeys]);
 
   return facts.preview;
 };
