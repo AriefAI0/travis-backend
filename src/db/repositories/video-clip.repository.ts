@@ -6,7 +6,8 @@ import { recordingIngest, recordingIngestSegment, session, videoClip } from "../
 export type VideoClipPlaybackRow = {
   clipId: number;
   resultId: number;
-  sessionId: number;
+  // uploaded clips carry no session; the live read paths filter them out
+  sessionId: number | null;
   sessionStartEpoch: number | null;
   sessionEndEpoch: number | null;
   startOffsetMs: number;

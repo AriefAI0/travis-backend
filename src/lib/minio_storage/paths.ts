@@ -10,6 +10,11 @@ export interface Leaf {
 }
 
 // upload formats the app sends; the extension is never guessed from the bytes
+const VIDEO_EXTENSIONS: Record<string, string> = {
+  "video/mp4": "mp4",
+  "video/x-matroska": "mkv",
+  "video/quicktime": "mov",
+};
 const IMAGE_EXTENSIONS: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -18,6 +23,10 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
 
 export function imageExtension(contentType: string): string | null {
   return IMAGE_EXTENSIONS[contentType] ?? null;
+}
+
+export function videoExtension(contentType: string): string | null {
+  return VIDEO_EXTENSIONS[contentType] ?? null;
 }
 
 // zero-padded ten-digit segment index — lexicographic order = numeric order
@@ -170,6 +179,52 @@ export function raEvidenceStem(input: RaEvidenceStemInput): string {
   });
 
   return `${root}/${RA_FOLDER}/${slugify(input.itemLabel)}/${EVIDENCE_FOLDER}`;
+}
+
+// folder for one uploaded result, under the project alone — no session exists
+export const UPLOADED_FOLDER = "upload";
+
+export interface UploadedResultStemInput {
+  projectNumber: number;
+  projectTitle: string;
+  // an uploaded result has no session, so the project folder carries its date
+  uploadedAt: Date;
+  resultId: number;
+  itemLabel: string;
+}
+
+// one folder per result: two uploads of the same item never share a stem
+export function uploadedResultStem(input: UploadedResultStemInput): string {
+  const root = projectFolder({
+    projectNumber: input.projectNumber,
+    projectTitle: input.projectTitle,
+    displayNumber: 0,
+    startEpoch: Math.floor(input.uploadedAt.getTime() / 1000),
+  });
+
+  const folder = `${UPLOADED_FOLDER}-${input.resultId}`;
+  const slug = slugify(input.itemLabel);
+  return slug ? `${root}/${folder}/${slug}` : `${root}/${folder}`;
+}
+
+// evidence images hang under the uploaded result, same tail as RA
+export function uploadedEvidenceStem(input: UploadedResultStemInput): string {
+  return `${uploadedResultStem(input)}/${EVIDENCE_FOLDER}`;
+}
+
+export interface UploadedClipLeafInput extends UploadedResultStemInput {
+  clipId: number;
+  contentType: string;
+}
+
+// whole-file leaf beside the result's evidence; unknown types stay unreachable
+export function uploadedClipLeaf(input: UploadedClipLeafInput): Leaf | null {
+  const ext = videoExtension(input.contentType);
+  if (!ext) return null;
+  return {
+    bucket: env.BUCKET_MEDIA,
+    key: `${uploadedResultStem(input)}/clip-${input.clipId}.${ext}`,
+  };
 }
 
 // raw and annotated twins of one image, minted from a stored stem.
