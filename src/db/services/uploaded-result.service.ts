@@ -299,15 +299,15 @@ export const finalizeUploadedClip = async (
   }
 
   if (clip.multipartUploadId) {
-    if (parts.length === 0) {
-      throw new AppError(400, "validation_error", "parts are required for a multipart clip");
-    }
     // resume may send only the missing parts: merge with what MinIO already holds
     const listed = await listMultipartParts(leaf.bucket, leaf.key, clip.multipartUploadId).catch(
       () => [],
     );
     const merged = new Map(listed.map((part) => [part.part, part.etag]));
     for (const part of parts) merged.set(part.partNumber, part.etag);
+    if (merged.size === 0) {
+      throw new AppError(400, "validation_error", "parts are required for a multipart clip");
+    }
     await completeMultipart(
       leaf.bucket,
       leaf.key,
