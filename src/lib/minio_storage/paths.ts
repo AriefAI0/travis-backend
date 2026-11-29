@@ -218,13 +218,23 @@ export interface UploadedClipLeafInput extends UploadedResultStemInput {
 }
 
 // whole-file leaf beside the result's evidence; unknown types stay unreachable
+// object key for an uploaded clip, from the stem its row already holds
+export function uploadedClipObjectKey(
+  storageStem: string,
+  clipId: number,
+  contentType: string,
+): string | null {
+  const ext = videoExtension(contentType);
+  return ext ? `${storageStem}/clip-${clipId}.${ext}` : null;
+}
+
 export function uploadedClipLeaf(input: UploadedClipLeafInput): Leaf | null {
-  const ext = videoExtension(input.contentType);
-  if (!ext) return null;
-  return {
-    bucket: env.BUCKET_MEDIA,
-    key: `${uploadedResultStem(input)}/clip-${input.clipId}.${ext}`,
-  };
+  const key = uploadedClipObjectKey(
+    uploadedResultStem(input),
+    input.clipId,
+    input.contentType,
+  );
+  return key ? { bucket: env.BUCKET_MEDIA, key } : null;
 }
 
 // raw and annotated twins of one image, minted from a stored stem.

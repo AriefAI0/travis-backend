@@ -2,16 +2,22 @@ import type { Caller } from "../../lib/caller";
 import { AppError, notFound } from "../../lib/error";
 import { VideoProbeError, probeUploadedVideo } from "../../lib/ffmpeg";
 import { log } from "../../lib/logger";
-import { mintGetUrl, mintPutUrl } from "../../lib/minio_storage/mint";
+import {
+  PRESIGN_PUT_TTL_SECONDS,
+  mintGetUrl,
+  mintPutUrl,
+} from "../../lib/minio_storage/mint";
 import {
   completeMultipart,
   initiateMultipart,
+  listMultipartParts,
   mintPartUrl,
   partSizeFor,
   type UploadedPart,
 } from "../../lib/minio_storage/multipart";
 import { minio } from "../../lib/minio_storage/clients";
 import {
+  imageEvidenceLeaves,
   uploadedClipLeaf,
   uploadedResultStem,
   videoExtension,
@@ -28,8 +34,10 @@ import {
 import {
   createVideoClipRecord,
   findVideoClipById,
+  listPendingUploadedClipsByResultId,
   updateVideoClipById,
 } from "../repositories/video-clip.repository";
+import { listPendingResultImagesByResultId } from "../repositories/result-image.repository";
 import { enqueueClipStill } from "../../features/recording/jobs/thumbnails";
 import { writeAudit } from "./audit.service";
 import { getCurrentInspectionForm } from "./inspection-form.service";
@@ -358,4 +366,120 @@ export const mintUploadedClipParts = async (
       })),
     ),
   };
+};
+
+// Playback URL for a finished upload; pending rows never leak a 404 link.
+export const getUploadedClipPlayUrl = async (
+  clipId: number,
+  caller: Caller,
+  database?: DbOrTx,
+) => {
+  const { clip, leaf } = await loadUploadedClip(clipId, caller, database);
+  if (!leaf || clip.sourceKind !== "uploaded") {
+    throw new AppError(409, "clip_not_ready", "clip is not an uploaded file");
+  }
+  if (clip.uploadStatus !== "ready") {
+    throw new AppError(409, "clip_not_ready", "clip upload has not finished");
+  }
+
+  const TTL_SECONDS = 24 * 60 * 60;
+  return {
+    url: await mintGetUrl(leaf.bucket, leaf.key, TTL_SECONDS),
+    expiresAt: new Date(Date.now() + TTL_SECONDS * 1000).toISOString(),
+    durationMs: clip.endOffsetMs ?? 0,
+    contentType: clip.contentType,
+  };
+};
+
+const putExpiresAt = (): string =>
+  new Date(Date.now() + PRESIGN_PUT_TTL_SECONDS * 1000).toISOString();
+
+// Resume read: pending rows plus fresh tickets, never a stale link.
+export const getUploadedResultState = async (
+  resultId: number,
+  caller: Caller,
+  database?: DbOrTx,
+) => {
+  const resultRow = await findResultById(resultId, database);
+  if (!resultRow) throw notFound("Result");
+
+  const project = await findProjectById(resultRow.projectId, caller.organizationId, database);
+  if (!project) throw notFound("Result");
+
+  const [clips, images, stemInput] = await Promise.all([
+    listPendingUploadedClipsByResultId(resultId, database),
+    listPendingResultImagesByResultId(resultId, database),
+    stemInputFor(resultRow, project, database),
+  ]);
+
+  const clipRows: Array<{ clipId: number; fileName: string; uploadStatus: string }> = [];
+  const imageRows: Array<{ imageId: number; fileName: string; status: string }> = [];
+  const tickets: unknown[] = [];
+
+  for (const clip of clips) {
+    const leaf = uploadedClipLeaf({
+      ...stemInput,
+      clipId: clip.clipId,
+      contentType: clip.contentType ?? "",
+    });
+    if (!leaf) continue;
+    const fileName = leaf.key.slice(leaf.key.lastIndexOf("/") + 1);
+    clipRows.push({ clipId: clip.clipId, fileName, uploadStatus: clip.uploadStatus });
+
+    if (clip.multipartUploadId) {
+      const partSize = partSizeFor(clip.fileSizeBytes ?? 0);
+      const totalParts = Math.ceil((clip.fileSizeBytes ?? 0) / partSize);
+      const listed = await listMultipartParts(
+        leaf.bucket,
+        leaf.key,
+        clip.multipartUploadId,
+      ).catch(() => []);
+      const uploaded = new Set(listed.map((part) => part.part));
+      const missing = Array.from({ length: totalParts }, (_, index) => index + 1).filter(
+        (partNumber) => !uploaded.has(partNumber),
+      );
+
+      tickets.push({
+        kind: "clip",
+        clipId: clip.clipId,
+        fileName,
+        uploadId: clip.multipartUploadId,
+        parts: await Promise.all(
+          missing.map(async (partNumber) => ({
+            partNumber,
+            url: await mintPartUrl(
+              leaf.bucket,
+              leaf.key,
+              clip.multipartUploadId!,
+              partNumber,
+            ),
+          })),
+        ),
+      });
+      continue;
+    }
+
+    tickets.push({
+      kind: "clip",
+      clipId: clip.clipId,
+      fileName,
+      url: await mintPutUrl(leaf.bucket, leaf.key),
+      expiresAt: putExpiresAt(),
+    });
+  }
+
+  for (const image of images) {
+    const leaf = imageEvidenceLeaves(image.storageStem, image.imageId, image.contentType).raw;
+    const fileName = leaf.key.slice(leaf.key.lastIndexOf("/") + 1);
+    imageRows.push({ imageId: image.imageId, fileName, status: image.status });
+    tickets.push({
+      kind: "image",
+      imageId: image.imageId,
+      fileName,
+      url: await mintPutUrl(leaf.bucket, leaf.key),
+      expiresAt: putExpiresAt(),
+    });
+  }
+
+  return { resultId, clips: clipRows, images: imageRows, tickets };
 };

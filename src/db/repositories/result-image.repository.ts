@@ -42,6 +42,16 @@ export const listResultImageRecordsByResultId = async (
   });
 
 /** Batched image fetch across many results (kills the sidebar/playback N+1). */
+// Pending evidence only: what the resume card must re-upload.
+export const listPendingResultImagesByResultId = async (
+  resultId: number,
+  database: DbOrTx = db,
+) =>
+  database.query.resultImage.findMany({
+    where: and(eq(resultImage.resultId, resultId), eq(resultImage.status, "pending")),
+    orderBy: asc(resultImage.imageId),
+  });
+
 export const listResultImageRecordsByResultIds = async (
   resultIds: number[],
   database: DbOrTx = db,

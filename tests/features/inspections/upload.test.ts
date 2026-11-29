@@ -12,10 +12,11 @@ import {
 } from "../../helpers/db";
 import { json } from "../../helpers/json";
 import { inspectionRoutes } from "../../../src/features/inspections/routes";
+import { recordingRoutes } from "../../../src/features/recording/routes";
 import { resultRoutes } from "../../../src/features/results/routes";
 import * as schema from "../../../src/db/schema";
 
-const app = appFor(testDb, inspectionRoutes, resultRoutes);
+const app = appFor(testDb, inspectionRoutes, recordingRoutes, resultRoutes);
 
 let adminToken = "";
 let operatorToken = "";
@@ -310,6 +311,142 @@ describe("uploaded result create", () => {
       const { clipId } = await uploaded();
 
       const res = await authRequest(`/api/v1/clips/${clipId}/finalize`, { method: "POST" }, operatorToken);
+      expect(res.status).toBe(403);
+    });
+  });
+
+  describe("play-url and playback read", () => {
+    const uploaded = async () => {
+      await seedWorld();
+      const res = await createUploaded({
+        target: { kind: "description", id: 30 },
+        inspectionTypeCode: "GVI",
+        payload: GVI_PAYLOAD,
+        clips: [clip()],
+      });
+      expect(res.status).toBe(201);
+      const data = (await json(res)).data as Record<string, any>;
+      return { resultId: data.resultId as number, clipId: data.clips[0].clipId as number };
+    };
+
+    it("refuses a pending clip", async () => {
+      const { clipId } = await uploaded();
+
+      const res = await authRequest(`/api/v1/clips/${clipId}/play-url`);
+      expect(res.status).toBe(409);
+      expect((await json(res)).code).toBe("clip_not_ready");
+    });
+
+    it("serves a 24h url once ready", async () => {
+      const { clipId } = await uploaded();
+      await testDb
+        .update(schema.videoClip)
+        .set({ uploadStatus: "ready", endOffsetMs: 4200 })
+        .where(eq(schema.videoClip.clipId, clipId));
+
+      const res = await authRequest(`/api/v1/clips/${clipId}/play-url`);
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+      expect(data.url).toContain(`/clip-${clipId}.mp4`);
+      expect(data.durationMs).toBe(4200);
+      expect(data.contentType).toBe("video/mp4");
+    });
+
+    it("includes an uploaded clip in the batch playback read", async () => {
+      const { resultId, clipId } = await uploaded();
+
+      const res = await authRequest("/api/v1/clips/by-result-ids", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resultIds: [resultId] }),
+      });
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+      expect(data[String(resultId)][0].clipId).toBe(clipId);
+      expect(data[String(resultId)][0].sessionId).toBeNull();
+    });
+  });
+
+  describe("upload-state", () => {
+    const uploaded = async (body: Record<string, unknown> = { clips: [clip()], images: [image()] }) => {
+      await seedWorld();
+      const res = await createUploaded({
+        target: { kind: "description", id: 30 },
+        inspectionTypeCode: "GVI",
+        payload: GVI_PAYLOAD,
+        ...body,
+      });
+      expect(res.status).toBe(201);
+      const data = (await json(res)).data as Record<string, any>;
+      return {
+        resultId: data.resultId as number,
+        clipId: data.clips[0]?.clipId as number | undefined,
+        imageId: data.images[0]?.imageId as number | undefined,
+      };
+    };
+
+    it("lists pending rows with a fresh ticket for each", async () => {
+      const { resultId, clipId, imageId } = await uploaded();
+
+      const res = await authRequest(`/api/v1/results/${resultId}/upload-state`);
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+
+      expect(data.clips).toEqual([
+        { clipId, fileName: `clip-${clipId}.mp4`, uploadStatus: "pending" },
+      ]);
+      expect(data.images).toEqual([
+        { imageId, fileName: expect.any(String), status: "pending" },
+      ]);
+      expect(data.tickets).toHaveLength(2);
+      const clipTicket = data.tickets.find((row: any) => row.kind === "clip");
+      expect(clipTicket.url).toContain(`/clip-${clipId}.mp4`);
+      expect(clipTicket.uploadId).toBeUndefined();
+      const imageTicket = data.tickets.find((row: any) => row.kind === "image");
+      expect(imageTicket.imageId).toBe(imageId);
+      expect(imageTicket.url).toBeString();
+    });
+
+    it("mints missing part urls for a multipart clip", async () => {
+      const { resultId, clipId } = await uploaded({ clips: [clip()] });
+      await testDb
+        .update(schema.videoClip)
+        .set({ multipartUploadId: "upload-1", fileSizeBytes: 70 * 1024 * 1024 })
+        .where(eq(schema.videoClip.clipId, clipId!));
+
+      const res = await authRequest(`/api/v1/results/${resultId}/upload-state`);
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+
+      const ticket = data.tickets[0];
+      expect(ticket.uploadId).toBe("upload-1");
+      expect(ticket.url).toBeUndefined();
+      // 70 MiB at the 16 MiB part floor = five 14 MiB parts
+      expect(ticket.parts.map((part: any) => part.partNumber)).toEqual([1, 2, 3, 4, 5]);
+      expect(ticket.parts[0].url).toBeString();
+    });
+
+    it("returns empty lists once every row is ready", async () => {
+      const { resultId, clipId, imageId } = await uploaded();
+      await testDb
+        .update(schema.videoClip)
+        .set({ uploadStatus: "ready" })
+        .where(eq(schema.videoClip.clipId, clipId!));
+      await testDb
+        .update(schema.resultImage)
+        .set({ status: "ready" })
+        .where(eq(schema.resultImage.imageId, imageId!));
+
+      const res = await authRequest(`/api/v1/results/${resultId}/upload-state`);
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+      expect(data).toEqual({ resultId, clips: [], images: [], tickets: [] });
+    });
+
+    it("refuses an operator", async () => {
+      const { resultId } = await uploaded();
+
+      const res = await authRequest(`/api/v1/results/${resultId}/upload-state`, {}, operatorToken);
       expect(res.status).toBe(403);
     });
   });

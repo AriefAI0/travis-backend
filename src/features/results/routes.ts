@@ -32,6 +32,8 @@ import {
 import { listSessionRecordingsByProjectId } from "../../db/services/video.service";
 import {
   finalizeUploadedClip,
+  getUploadedClipPlayUrl,
+  getUploadedResultState,
   mintUploadedClipParts,
 } from "../../db/services/uploaded-result.service";
 import { getTargetResultSidebar, getTargetResultsBatch } from "../../db/services/target-results.service";
@@ -305,6 +307,20 @@ export const resultRoutes = (database?: DbOrTx) => {
     requireAdministrator(c);
     const body = await parseBody(c, finalizeUploadedClipSchema);
     return ok(c, await finalizeUploadedClip(clipId, body.parts, callerOf(c), database));
+  });
+
+  // Resume read: pending rows and freshly minted tickets.
+  routes.get("/api/v1/results/:resultId/upload-state", guard, async (c) => {
+    const resultId = parseId(c, "resultId");
+    requireAdministrator(c);
+    return ok(c, await getUploadedResultState(resultId, callerOf(c), database));
+  });
+
+  // Playback link for a finished upload; pending rows answer 409.
+  routes.get("/api/v1/clips/:clipId/play-url", guard, async (c) => {
+    const clipId = parseId(c, "clipId");
+    requireAdministrator(c);
+    return ok(c, await getUploadedClipPlayUrl(clipId, callerOf(c), database));
   });
 
   // Multi-hour uploads re-mint part URLs instead of stretching one TTL.

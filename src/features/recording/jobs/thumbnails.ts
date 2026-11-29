@@ -272,7 +272,49 @@ export const runThumbnailJob = async (
   }
 };
 
-// One card still per clip, taken from its first sealed segment.
+// One frame from a remote upload; seek ladder keeps a dark sample from winning.
+const stillFromUploaded = async (
+  deps: ThumbnailDeps,
+  directory: string,
+  clipId: number,
+  source: { objectUrl: string; durationMs: number },
+): Promise<Uint8Array | null> => {
+  const quarter = source.durationMs >= 4_000 ? Math.round(source.durationMs * 0.25 / 1000) : 1;
+  let detail = "";
+
+  for (const [index, seconds] of [...new Set([quarter, 1, 0])].entries()) {
+    const file = stillPath(directory, `uploaded-${index}`);
+
+    try {
+      await deps.runFfmpeg(
+        env.FFMPEG_PATH,
+        [
+          "-y",
+          ...(seconds > 0 ? ["-ss", String(seconds)] : []),
+          "-i", source.objectUrl,
+          "-frames:v", "1",
+          "-update", "1",
+          "-vf", `scale=${STILL_WIDTH}:-2`,
+          file,
+        ],
+        env.FFMPEG_TIMEOUT_MS,
+      );
+
+      const body = await readFile(file).catch(() => null);
+      if (body !== null && body.byteLength > 0) {
+        return new Uint8Array(body);
+      }
+    } catch (error) {
+      detail = String(error).slice(0, 400);
+    }
+  }
+
+  // total failure stays a skip: the sweep retries while the key is null
+  log.error("uploaded clip still failed", { clipId, detail });
+  return null;
+};
+
+// One card still per clip: first sealed segment live, stored object uploaded.
 export const runClipStillJob = async (
   clipId: number,
   deps: ThumbnailDeps = defaultDeps,
@@ -284,10 +326,16 @@ export const runClipStillJob = async (
 
   const directory = await mkdtemp(path.join(tmpdir(), `travis-clip-still-${clipId}-`));
   try {
-    const file = segmentPath(directory, 0);
-    await deps.fetchSegment(source.firstSegmentObjectKey, file);
+    let body: Uint8Array | null;
 
-    const body = await writeStill(deps, directory, file, "clip", STILL_WIDTH, 0);
+    if (source.sourceKind === "uploaded") {
+      body = await stillFromUploaded(deps, directory, clipId, source);
+    } else {
+      const file = segmentPath(directory, 0);
+      await deps.fetchSegment(source.firstSegmentObjectKey, file);
+      body = await writeStill(deps, directory, file, "clip", STILL_WIDTH, 0);
+    }
+
     if (!body) {
       return { clipId, stillStored: false, skipped: false };
     }

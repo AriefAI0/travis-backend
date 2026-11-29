@@ -1,6 +1,7 @@
 // Everything a thumbnail job needs to know, and the one place its rows land.
 // The job itself only runs FFmpeg and moves bytes; the decisions live here.
 
+import { env } from "../../config/env";
 import type { DbOrTx } from "../client";
 import { db } from "../client";
 import { findSessionById } from "../repositories/session.repository";
@@ -14,9 +15,13 @@ import {
   listTimelineThumbnailTimestampsBySessionId,
 } from "../repositories/timeline-thumbnail.repository";
 import {
+  findVideoClipById,
   listClipIdsWithThumbnailWork,
+  listUploadedClipIdsWithThumbnailWork,
   updateVideoClipById,
 } from "../repositories/video-clip.repository";
+import { mintGetUrl } from "../../lib/minio_storage/mint";
+import { uploadedClipObjectKey } from "../../lib/minio_storage/paths";
 import type { timelineThumbnail } from "../schema";
 
 // One sealed segment a thumbnail run may read.
@@ -45,11 +50,9 @@ export type ThumbnailSource = {
 };
 
 // One clip still: the first playable segment and where its object belongs.
-export type ClipStillSource = {
-  clipId: number;
-  keyPrefix: string;
-  firstSegmentObjectKey: string;
-};
+export type ClipStillSource =
+  | { clipId: number; sourceKind: "live"; keyPrefix: string; firstSegmentObjectKey: string }
+  | { clipId: number; sourceKind: "uploaded"; keyPrefix: string; objectUrl: string; durationMs: number };
 
 // A hole ends the prefix: stills past it would sit at the wrong offset.
 const contiguousRows = <Row extends { sequence: number }>(rows: Row[]): Row[] => {
@@ -69,8 +72,14 @@ export const listMastersNeedingThumbnails = (database?: DbOrTx): Promise<number[
   listSessionIdsWithThumbnailWork(database ?? db);
 
 // Clips holding segments with no still yet.
-export const listClipsNeedingThumbnails = (database?: DbOrTx): Promise<number[]> =>
-  listClipIdsWithThumbnailWork(database ?? db);
+export const listClipsNeedingThumbnails = async (database?: DbOrTx): Promise<number[]> => {
+  const handle = database ?? db;
+  const [live, uploaded] = await Promise.all([
+    listClipIdsWithThumbnailWork(handle),
+    listUploadedClipIdsWithThumbnailWork(handle),
+  ]);
+  return [...new Set([...live, ...uploaded])];
+};
 
 // flow: session > playable ingest > frozen key prefix > sealed segments
 export const loadThumbnailSource = async (
@@ -114,6 +123,25 @@ export const loadClipStillSource = async (
 ): Promise<ClipStillSource | null> => {
   const handle = database ?? db;
 
+  const clip = await findVideoClipById(clipId, handle);
+  if (!clip) return null;
+
+  // an uploaded clip has no segments: the still reads the stored object
+  if (clip.sourceKind === "uploaded") {
+    if (clip.uploadStatus !== "ready" || !clip.storageStem || !clip.contentType) {
+      return null;
+    }
+    const key = uploadedClipObjectKey(clip.storageStem, clipId, clip.contentType);
+    if (!key) return null;
+    return {
+      clipId,
+      sourceKind: "uploaded",
+      keyPrefix: `${clip.storageStem}/clip-${clipId}`,
+      objectUrl: await mintGetUrl(env.BUCKET_MEDIA, key, 3_600),
+      durationMs: clip.endOffsetMs ?? 0,
+    };
+  }
+
   const ingest = await findPlayableIngestRecord({ kind: "clip", id: clipId }, handle);
   if (!ingest) return null;
 
@@ -123,6 +151,7 @@ export const loadClipStillSource = async (
 
   return {
     clipId,
+    sourceKind: "live",
     keyPrefix: ingest.keyPrefix,
     firstSegmentObjectKey: first.objectKey,
   };
