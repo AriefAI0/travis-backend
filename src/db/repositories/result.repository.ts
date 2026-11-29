@@ -39,6 +39,22 @@ export const maxResultDisplayNumberBySessionId = async (
   return rows[0]?.displayNumber ?? null;
 };
 
+// project-wide ordinal for a sessionless result; the caller locks the project
+// row first so two concurrent creates cannot pick the same number
+export const maxResultDisplayNumberByProjectId = async (
+  projectId: number,
+  database: DbOrTx = db,
+) => {
+  const rows = await database
+    .select({ displayNumber: result.displayNumber })
+    .from(result)
+    .where(and(eq(result.projectId, projectId), isNotNull(result.displayNumber)))
+    .orderBy(desc(result.displayNumber))
+    .limit(1);
+
+  return rows[0]?.displayNumber ?? null;
+};
+
 export const listResultRecords = async (database: DbOrTx = db) =>
   database.query.result.findMany({
     where: isNull(result.archivedAt),

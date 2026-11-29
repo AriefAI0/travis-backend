@@ -1121,6 +1121,37 @@ export const clipEventMarkerInputSchema = z.object({
   positionMs: z.number().int().nonnegative(),
 });
 
+// upload-result create: a sessionless result plus the whole-file manifest.
+// contentType drives the stored extension, so both sides are closed lists.
+const uploadedClipSchema = z.object({
+  fileName: z.string().min(1),
+  contentType: z.enum(["video/mp4", "video/x-matroska", "video/quicktime"]),
+  fileSizeBytes: z.number().int().positive(),
+});
+const uploadedImageSchema = z.object({
+  fileName: z.string().min(1),
+  contentType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  fileSizeBytes: z.number().int().positive(),
+});
+export const createUploadedResultSchema = z
+  .object({
+    projectId: id,
+    target: z.object({
+      kind: z.enum(["description", "part_code"]),
+      id,
+    }),
+    inspectionTypeCode: inspectionType,
+    resultClass: z.enum(["normal", "anomaly"]).default("normal"),
+    remarks: optionalText,
+    payload: z.unknown(),
+    clips: z.array(uploadedClipSchema).max(10).default([]),
+    images: z.array(uploadedImageSchema).max(50).default([]),
+  })
+  .strict()
+  .refine((v) => v.clips.length + v.images.length > 0, {
+    message: "at least one clip or image is required",
+  });
+
 export const stopInspectionSchema = z.object({
   remarks: optionalText,
   // typed detail payload — discriminated union checked in the service

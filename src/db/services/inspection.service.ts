@@ -125,7 +125,7 @@ export type ActiveInspection = {
 };
 
 // resolve the target > owning project through the task tree chain
-const resolveInspectionTarget = async (
+export const resolveInspectionTarget = async (
   input: Pick<StartInspectionInput, "descriptionId" | "partCodeId">,
   database?: DbOrTx,
 ): Promise<{ projectId: number; descriptionId: number | null; partCodeId: number | null }> => {

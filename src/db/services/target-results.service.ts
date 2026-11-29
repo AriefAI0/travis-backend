@@ -55,29 +55,34 @@ const loadEvidenceLookups = async (results: ResultRow[], database?: DbOrTx) => {
 
 type EvidenceLookups = Awaited<ReturnType<typeof loadEvidenceLookups>>;
 
-// flow: rows + lookups > group by session > sidebar sessions
+// flow: rows + lookups > group by session (null bucket = admin upload) > sidebar
 const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => {
   const { sessionById, imagesByResultId, clipsByResultId, playableClipIds } = lookups;
 
-  const resultsBySessionId = new Map<number, ResultRow[]>();
-  for (const row of withSession(results)) {
+  const resultsBySessionId = new Map<number | null, ResultRow[]>();
+  for (const row of results) {
     const bucket = resultsBySessionId.get(row.sessionId) ?? [];
     bucket.push(row);
     resultsBySessionId.set(row.sessionId, bucket);
   }
 
-  return Promise.all(
-    [...resultsBySessionId.keys()]
-      .sort((a, b) => a - b)
-      .map(async (sessionId) => {
-        const sessionRecord = sessionById.get(sessionId);
-        const rows = resultsBySessionId.get(sessionId) ?? [];
+  // live sessions in id order, the uploaded bucket last
+  const sessionKeys = [...resultsBySessionId.keys()].sort((a, b) =>
+    a === b ? 0 : a === null ? 1 : b === null ? -1 : a - b,
+  );
 
-        return {
-          sessionId,
-          sessionName: sessionRecord?.name ?? null,
-          sessionDisplayNumber: sessionRecord?.displayNumber ?? null,
-          results: await Promise.all(
+  return Promise.all(
+    sessionKeys.map(async (sessionId) => {
+      const sessionRecord = sessionId === null ? undefined : sessionById.get(sessionId);
+      const rows = resultsBySessionId.get(sessionId) ?? [];
+
+      return {
+        sessionId,
+        sessionName: sessionRecord?.name ?? null,
+        sessionDisplayNumber: sessionRecord?.displayNumber ?? null,
+        // the drawer labels sessionless rows as uploads, not recordings
+        source: sessionId === null ? ("uploaded" as const) : ("live" as const),
+        results: await Promise.all(
             rows.map(async (row) => {
               const entryImages = imagesByResultId.get(row.resultId) ?? [];
               return {
@@ -112,8 +117,8 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
               };
             }),
           ),
-        };
-      }),
+      };
+    }),
   );
 };
 

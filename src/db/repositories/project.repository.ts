@@ -99,6 +99,15 @@ export const findProjectByIdInternal = async (
     where: eq(project.projectId, projectId),
   })) ?? null;
 
+// serialize result-ordinal allocation for one project until the tx ends
+export const lockProjectRow = async (projectId: number, database: DbOrTx) => {
+  await database
+    .select({ projectId: project.projectId })
+    .from(project)
+    .where(eq(project.projectId, projectId))
+    .for("update");
+};
+
 // flow: tree counts > target counts > finished-target counts > merge by project
 // Only the project list is org-filtered; every count joins on projectId, so it
 // is scoped by construction.

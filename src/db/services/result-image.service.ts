@@ -3,6 +3,7 @@ import {
   imageExtension,
   raEvidenceStem,
   resultEvidenceStem,
+  uploadedEvidenceStem,
 } from "../../lib/minio_storage/paths";
 import { AppError } from "../../lib/error";
 import type { Caller } from "../../lib/caller";
@@ -80,18 +81,26 @@ const resolveImageStem = async (
     throw new AppError(404, "not_found", `project ${resultRow.projectId} not found`);
   }
 
-  // An RA mark has no session and no clip, so its evidence sits under the
-  // project folder alone — the 409 below stays for any other sessionless row.
+  // An uploaded result is sessionless by design: its evidence sits under the
+  // upload folder, keyed by the result alone. RA keeps its marked folder.
   if (resultRow.sessionId === null) {
+    const itemLabel = await resolveTargetLabel(resultRow, database);
+
     if (!resultRow.isRa) {
-      throw new AppError(409, "wrong_state", `result ${resultRow.resultId} has no session`);
+      return uploadedEvidenceStem({
+        projectNumber: project.displayNumber,
+        projectTitle: project.title,
+        uploadedAt: resultRow.createdAt,
+        resultId: resultRow.resultId,
+        itemLabel,
+      });
     }
 
     return raEvidenceStem({
       projectNumber: project.displayNumber,
       projectTitle: project.title,
       markedAt: resultRow.createdAt,
-      itemLabel: await resolveTargetLabel(resultRow, database),
+      itemLabel,
     });
   }
 
