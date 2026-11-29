@@ -1,7 +1,16 @@
 import type { Caller } from "../../lib/caller";
 import { AppError, notFound } from "../../lib/error";
-import { mintPutUrl } from "../../lib/minio_storage/mint";
-import { initiateMultipart, partSizeFor } from "../../lib/minio_storage/multipart";
+import { VideoProbeError, probeUploadedVideo } from "../../lib/ffmpeg";
+import { log } from "../../lib/logger";
+import { mintGetUrl, mintPutUrl } from "../../lib/minio_storage/mint";
+import {
+  completeMultipart,
+  initiateMultipart,
+  mintPartUrl,
+  partSizeFor,
+  type UploadedPart,
+} from "../../lib/minio_storage/multipart";
+import { minio } from "../../lib/minio_storage/clients";
 import {
   uploadedClipLeaf,
   uploadedResultStem,
@@ -13,12 +22,15 @@ import { db, type DbOrTx } from "../client";
 import { findProjectById, lockProjectRow } from "../repositories/project.repository";
 import {
   createResultRecord,
+  findResultById,
   maxResultDisplayNumberByProjectId,
 } from "../repositories/result.repository";
 import {
   createVideoClipRecord,
+  findVideoClipById,
   updateVideoClipById,
 } from "../repositories/video-clip.repository";
+import { enqueueClipStill } from "../../features/recording/jobs/thumbnails";
 import { writeAudit } from "./audit.service";
 import { getCurrentInspectionForm } from "./inspection-form.service";
 import { resolveInspectionTarget } from "./inspection.service";
@@ -57,6 +69,19 @@ export type CreateUploadedResultOutput = {
   clips: UploadedClipTicket[];
   images: { imageId: number; url: string; expiresAt: string }[];
 };
+
+// stem input needs the persisted row: result id and createdAt come from the db
+const stemInputFor = async (
+  resultRow: { resultId: number; createdAt: Date; descriptionId: number | null; partCodeId: number | null },
+  project: { displayNumber: number; title: string },
+  database?: DbOrTx,
+) => ({
+  projectNumber: project.displayNumber,
+  projectTitle: project.title,
+  uploadedAt: resultRow.createdAt,
+  resultId: resultRow.resultId,
+  itemLabel: await resolveTargetLabel(resultRow, database),
+});
 
 // flow: project > target match > form > ordinal > result + clips + detail +
 // audit, one tx > presigned tickets outside it
@@ -114,13 +139,7 @@ export const createUploadedResult = async (
     if (!resultRow) throw new Error("result insert returned no row");
 
     // the stem needs the result id and createdAt, so it is built after insert
-    const stemInput = {
-      projectNumber: project.displayNumber,
-      projectTitle: project.title,
-      uploadedAt: resultRow.createdAt,
-      resultId: resultRow.resultId,
-      itemLabel: await resolveTargetLabel(resultRow, tx),
-    };
+    const stemInput = await stemInputFor(resultRow, project, tx);
     const stem = uploadedResultStem(stemInput);
 
     const clips = [];
@@ -213,4 +232,130 @@ export const createUploadedResult = async (
   }
 
   return { resultId, clips: clipTickets, images: imageTickets };
+};
+
+// flow: clip > result > org-scoped project > uploaded leaf
+const loadUploadedClip = async (clipId: number, caller: Caller, database?: DbOrTx) => {
+  const clip = await findVideoClipById(clipId, database);
+  if (!clip) throw notFound("Clip");
+
+  const resultRow = await findResultById(clip.resultId, database);
+  if (!resultRow) throw notFound("Clip");
+
+  const project = await findProjectById(resultRow.projectId, caller.organizationId, database);
+  if (!project) throw notFound("Clip");
+
+  const leaf = uploadedClipLeaf({
+    ...(await stemInputFor(resultRow, project, database)),
+    clipId: clip.clipId,
+    contentType: clip.contentType ?? "",
+  });
+
+  return { clip, leaf };
+};
+
+export type FinalizeUploadedClipOutput = {
+  clipId: number;
+  uploadStatus: "ready";
+  durationMs: number;
+  contentType: string | null;
+};
+
+// flow: uploaded pending clip > complete multipart > stat > size > probe >
+// ready + still job
+export const finalizeUploadedClip = async (
+  clipId: number,
+  parts: UploadedPart[],
+  caller: Caller,
+  database?: DbOrTx,
+): Promise<FinalizeUploadedClipOutput> => {
+  const { clip, leaf } = await loadUploadedClip(clipId, caller, database);
+  if (clip.sourceKind !== "uploaded") {
+    throw new AppError(409, "wrong_state", "only uploaded clips can be finalized");
+  }
+  if (clip.uploadStatus === "ready") {
+    return {
+      clipId,
+      uploadStatus: "ready",
+      durationMs: clip.endOffsetMs ?? 0,
+      contentType: clip.contentType,
+    };
+  }
+  if (clip.uploadStatus === "failed") {
+    throw new AppError(409, "clip_corrupt", "this clip already failed its upload check");
+  }
+  if (!leaf) {
+    throw new AppError(400, "validation_error", `unsupported contentType ${clip.contentType}`);
+  }
+
+  if (clip.multipartUploadId) {
+    if (parts.length === 0) {
+      throw new AppError(400, "validation_error", "parts are required for a multipart clip");
+    }
+    await completeMultipart(leaf.bucket, leaf.key, clip.multipartUploadId, parts);
+  }
+
+  const stat = await minio.statObject(leaf.bucket, leaf.key).catch(() => null);
+  if (!stat) {
+    throw new AppError(409, "clip_not_uploaded", "the clip object was never uploaded");
+  }
+  if (clip.fileSizeBytes !== null && stat.size !== clip.fileSizeBytes) {
+    throw new AppError(
+      409,
+      "size_mismatch",
+      `expected ${clip.fileSizeBytes} bytes, stored ${stat.size}`,
+    );
+  }
+
+  let probe;
+  try {
+    probe = await probeUploadedVideo(await mintGetUrl(leaf.bucket, leaf.key));
+  } catch (error) {
+    await updateVideoClipById(clipId, { uploadStatus: "failed" }, database);
+    log.error("uploaded clip probe failed", {
+      clipId,
+      detail: error instanceof VideoProbeError ? error.detail : String(error),
+    });
+    throw new AppError(409, "clip_corrupt", "the uploaded clip could not be decoded");
+  }
+
+  const durationMs = Math.max(1, Math.round(probe.durationSec * 1000));
+  await updateVideoClipById(
+    clipId,
+    {
+      startOffsetMs: 0,
+      endOffsetMs: durationMs,
+      uploadStatus: "ready",
+      multipartUploadId: null,
+    },
+    database,
+  );
+  enqueueClipStill(clipId);
+
+  return { clipId, uploadStatus: "ready", durationMs, contentType: clip.contentType };
+};
+
+// flow: in-progress multipart upload > fresh signed urls per requested part
+export const mintUploadedClipParts = async (
+  clipId: number,
+  partNumbers: number[],
+  caller: Caller,
+  database?: DbOrTx,
+) => {
+  const { clip, leaf } = await loadUploadedClip(clipId, caller, database);
+  if (!leaf || clip.sourceKind !== "uploaded" || !clip.multipartUploadId) {
+    throw new AppError(409, "wrong_state", "clip is not an in-progress multipart upload");
+  }
+  if (clip.uploadStatus !== "pending") {
+    throw new AppError(409, "wrong_state", "clip upload already finished");
+  }
+
+  return {
+    parts: await Promise.all(
+      partNumbers.map(async (partNumber) => ({
+        partNumber,
+        url: await mintPartUrl(leaf.bucket, leaf.key, clip.multipartUploadId!, partNumber),
+      })),
+    ),
+  };
 };

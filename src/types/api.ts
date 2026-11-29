@@ -1152,6 +1152,28 @@ export const createUploadedResultSchema = z
     message: "at least one clip or image is required",
   });
 
+// Multipart finalize names the parts the client already uploaded.
+export const finalizeUploadedClipSchema = z
+  .object({
+    parts: z
+      .array(
+        z.object({
+          partNumber: z.number().int().min(1).max(10_000),
+          etag: z.string().min(1),
+        }),
+      )
+      .max(10_000)
+      .default([]),
+  })
+  .strict();
+
+// Part refresh is requested per batch while a large upload is still running.
+export const uploadedClipPartsSchema = z
+  .object({
+    partNumbers: z.array(z.number().int().min(1).max(10_000)).min(1).max(50),
+  })
+  .strict();
+
 export const stopInspectionSchema = z.object({
   remarks: optionalText,
   // typed detail payload — discriminated union checked in the service

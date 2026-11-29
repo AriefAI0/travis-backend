@@ -157,7 +157,8 @@ export const createImageUploadTicket = async (
         resultId: resultRow.resultId,
         storageStem: stem,
         contentType: input.contentType,
-        status: options.status ?? "ready",
+        // an uploaded result has no session, so its evidence waits for finalize
+        status: options.status ?? (resultRow.sessionId === null ? "pending" : "ready"),
         remarks: input.remarks?.trim() || null,
       },
       tx,

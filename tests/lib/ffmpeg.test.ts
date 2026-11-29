@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { runFfmpegBounded } from "../../src/lib/ffmpeg";
+import { parseVideoProbe, runFfmpegBounded, VideoProbeError } from "../../src/lib/ffmpeg";
 
 // the runner is command-agnostic, so a node one-liner stands in for ffmpeg
 const node = (script: string): [string, string[]] => [process.execPath, ["-e", script]];
@@ -46,5 +46,34 @@ describe("runFfmpegBounded", () => {
     setTimeout(() => controller.abort(), 50);
 
     await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("parseVideoProbe", () => {
+  it("reduces a video answer to duration, codec, and container", () => {
+    const raw = JSON.stringify({
+      format: { duration: "12.5", format_name: "mov,mp4,m4a,3gp,3g2,mj2" },
+      streams: [{ codec_type: "audio", codec_name: "aac" }, { codec_type: "video", codec_name: "h264" }],
+    });
+
+    expect(parseVideoProbe(raw)).toEqual({
+      durationSec: 12.5,
+      videoCodec: "h264",
+      container: "mov,mp4,m4a,3gp,3g2,mj2",
+    });
+  });
+
+  it("rejects a file without a video stream", () => {
+    const raw = JSON.stringify({ format: { duration: "3" }, streams: [{ codec_type: "audio" }] });
+    expect(() => parseVideoProbe(raw)).toThrow(VideoProbeError);
+  });
+
+  it("rejects a non-positive duration", () => {
+    const raw = JSON.stringify({ format: { duration: "0" }, streams: [{ codec_type: "video" }] });
+    expect(() => parseVideoProbe(raw)).toThrow(VideoProbeError);
+  });
+
+  it("carries the raw tail for a corrupt answer", () => {
+    expect(() => parseVideoProbe("not json")).toThrow(VideoProbeError);
   });
 });

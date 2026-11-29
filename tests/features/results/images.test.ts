@@ -671,12 +671,12 @@ describe("evidence image routes", () => {
     const body = (await json(res)).data as Record<string, any>;
     expect(body.storageStem).toContain("/upload-6002");
 
-    // live-evidence path stays ready; only the admin upload path is pending
+    // live evidence stays ready; uploaded evidence waits for its finalize
     const rows = await testDb
       .select()
       .from(schema.resultImage)
       .where(eq(schema.resultImage.imageId, body.imageId));
-    expect(rows[0]!.status).toBe("ready");
+    expect(rows[0]!.status).toBe("pending");
   });
 });
 

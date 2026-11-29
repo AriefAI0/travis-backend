@@ -252,4 +252,65 @@ describe("uploaded result create", () => {
     expect(sessions[1]!.sessionId).toBeNull();
     expect(sessions[1]!.results).toHaveLength(1);
   });
+
+  describe("finalize guards", () => {
+    // fresh uploaded result plus the clip id the create route handed back
+    const uploaded = async () => {
+      await seedWorld();
+      const res = await createUploaded({
+        target: { kind: "description", id: 30 },
+        inspectionTypeCode: "GVI",
+        payload: GVI_PAYLOAD,
+        clips: [clip()],
+      });
+      expect(res.status).toBe(201);
+      const data = (await json(res)).data as Record<string, any>;
+      return { resultId: data.resultId as number, clipId: data.clips[0].clipId as number };
+    };
+
+    it("answers 404 for an unknown clip", async () => {
+      const res = await authRequest("/api/v1/clips/9999/finalize", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(404);
+    });
+
+    it("refuses to finalize a live clip", async () => {
+      const { resultId } = await uploaded();
+      await testDb.insert(schema.session).values({ displayNumber: 1, sessionId: 101, projectId: 1, name: "Run 1", startEpoch: 1000 });
+      const [liveClip] = await testDb
+        .insert(schema.videoClip)
+        .values({ resultId, sessionId: 101, startOffsetMs: 0 })
+        .returning({ clipId: schema.videoClip.clipId });
+
+      const res = await authRequest(`/api/v1/clips/${liveClip!.clipId}/finalize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(409);
+      expect((await json(res)).code).toBe("wrong_state");
+    });
+
+    it("refuses part minting on a single-PUT clip", async () => {
+      const { clipId } = await uploaded();
+
+      const res = await authRequest(`/api/v1/clips/${clipId}/multipart/parts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ partNumbers: [1] }),
+      });
+      expect(res.status).toBe(409);
+      expect((await json(res)).code).toBe("wrong_state");
+    });
+
+    it("blocks an operator from finalizing", async () => {
+      const { clipId } = await uploaded();
+
+      const res = await authRequest(`/api/v1/clips/${clipId}/finalize`, { method: "POST" }, operatorToken);
+      expect(res.status).toBe(403);
+    });
+  });
 });

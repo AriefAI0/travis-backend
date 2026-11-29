@@ -30,6 +30,10 @@ import {
   removeResultImage,
 } from "../../db/services/result-image.service";
 import { listSessionRecordingsByProjectId } from "../../db/services/video.service";
+import {
+  finalizeUploadedClip,
+  mintUploadedClipParts,
+} from "../../db/services/uploaded-result.service";
 import { getTargetResultSidebar, getTargetResultsBatch } from "../../db/services/target-results.service";
 import { projectIdOfTarget } from "../../db/services/task-structure.service";
 import { findResultImageById } from "../../db/repositories/result-image.repository";
@@ -49,10 +53,12 @@ import { parseBody, parseId } from "../../lib/parse";
 import { ok } from "../../lib/response";
 import {
   createResultImageSchema,
+  finalizeUploadedClipSchema,
   permanentRemoveImageSchema,
   resultCorrectionSchema,
   resultIdsSchema,
   targetIdsSchema,
+  uploadedClipPartsSchema,
 } from "../../types/api";
 
 // read views plus the admin correction and its evidence writes.
@@ -291,6 +297,22 @@ export const resultRoutes = (database?: DbOrTx) => {
     requireAdministrator(c);
 
     return ok(c, await finalizeAdminImageUpload(imageId, caller, database));
+  });
+
+  // Finish an uploaded clip: multipart assembly, size, codec, then the still job.
+  routes.post("/api/v1/clips/:clipId/finalize", guard, async (c) => {
+    const clipId = parseId(c, "clipId");
+    requireAdministrator(c);
+    const body = await parseBody(c, finalizeUploadedClipSchema);
+    return ok(c, await finalizeUploadedClip(clipId, body.parts, callerOf(c), database));
+  });
+
+  // Multi-hour uploads re-mint part URLs instead of stretching one TTL.
+  routes.post("/api/v1/clips/:clipId/multipart/parts", guard, async (c) => {
+    const clipId = parseId(c, "clipId");
+    requireAdministrator(c);
+    const body = await parseBody(c, uploadedClipPartsSchema);
+    return ok(c, await mintUploadedClipParts(clipId, body.partNumbers, callerOf(c), database));
   });
 
   // Fresh URL for copy, save, or download; the variant is resolved per request.
