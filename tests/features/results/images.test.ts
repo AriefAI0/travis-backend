@@ -650,8 +650,8 @@ describe("evidence image routes", () => {
     expect(await imageRowCount()).toBe(1);
   });
 
-  // The RA branch must not open the door for every sessionless row.
-  it("a sessionless non-RA result still refuses an evidence image", async () => {
+  // Uploaded results are sessionless non-RA rows; they now accept evidence.
+  it("a sessionless non-RA result accepts an evidence image", async () => {
     await seedResultContext();
     await testDb.insert(schema.result).values({
       displayNumber: 0,
@@ -667,7 +667,16 @@ describe("evidence image routes", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ contentType: "image/png" }),
     });
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(201);
+    const body = (await json(res)).data as Record<string, any>;
+    expect(body.storageStem).toContain("/upload-6002");
+
+    // live evidence stays ready; uploaded evidence waits for its finalize
+    const rows = await testDb
+      .select()
+      .from(schema.resultImage)
+      .where(eq(schema.resultImage.imageId, body.imageId));
+    expect(rows[0]!.status).toBe("pending");
   });
 });
 

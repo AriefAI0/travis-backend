@@ -11,6 +11,9 @@ import {
   resultEvidenceStem,
   segmentLeafV2,
   slugify,
+  uploadedClipLeaf,
+  uploadedEvidenceStem,
+  uploadedResultStem,
   v2SegmentIndexName,
 } from "../../../src/lib/minio_storage/paths";
 
@@ -219,6 +222,59 @@ describe("evidence image homes", () => {
     expect(imageEvidenceLeaves(legacy, 55, "image/jpeg").annotated.key).toBe(
       `${legacy}/img_55_annotated.jpg`,
     );
+  });
+});
+
+describe("uploaded result homes", () => {
+  const UPLOADED_AT = new Date("2026-02-19T13:07:42.000Z");
+  const PROJECT = {
+    projectNumber: 1,
+    projectTitle: "Platform North",
+    uploadedAt: UPLOADED_AT,
+    itemLabel: "Anode 14",
+  };
+  const ROOT = "1-platform-north-2026-02-19/upload-9001/anode-14";
+
+  // a second upload of the same item gets its own folder, never a shared stem
+  test("each uploaded result owns one folder", () => {
+    expect(uploadedResultStem({ ...PROJECT, resultId: 9001 })).toBe(ROOT);
+    expect(uploadedResultStem({ ...PROJECT, resultId: 9002 })).toBe(
+      "1-platform-north-2026-02-19/upload-9002/anode-14",
+    );
+  });
+
+  test("the uploaded evidence stem keeps the readable tail", () => {
+    expect(uploadedEvidenceStem({ ...PROJECT, resultId: 9001 })).toBe(
+      `${ROOT}/${EVIDENCE_FOLDER}`,
+    );
+  });
+
+  test("an empty item slug drops out of the uploaded folder", () => {
+    expect(uploadedResultStem({ ...PROJECT, resultId: 9001, itemLabel: "!!!" })).toBe(
+      "1-platform-north-2026-02-19/upload-9001",
+    );
+  });
+
+  // the leaf extension follows the declared format, never a probe
+  test("the clip leaf carries the upload format", () => {
+    expect(uploadedClipLeaf({ ...PROJECT, resultId: 9001, clipId: 12, contentType: "video/mp4" })).toEqual({
+      bucket: "travis-media",
+      key: `${ROOT}/clip-12.mp4`,
+    });
+    expect(
+      uploadedClipLeaf({ ...PROJECT, resultId: 9001, clipId: 12, contentType: "video/x-matroska" })
+        ?.key,
+    ).toBe(`${ROOT}/clip-12.mkv`);
+    expect(
+      uploadedClipLeaf({ ...PROJECT, resultId: 9001, clipId: 12, contentType: "video/quicktime" })
+        ?.key,
+    ).toBe(`${ROOT}/clip-12.mov`);
+  });
+
+  test("an unknown clip format has no leaf", () => {
+    expect(
+      uploadedClipLeaf({ ...PROJECT, resultId: 9001, clipId: 12, contentType: "video/avi" }),
+    ).toBeNull();
   });
 });
 

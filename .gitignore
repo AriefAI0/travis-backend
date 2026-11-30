@@ -51,3 +51,7 @@ CLAUDE.md
 native/gst-controller/build/
 native/gst-controller/resources/
 
+
+# agent session artifacts
+.pi/
+package-lock.json

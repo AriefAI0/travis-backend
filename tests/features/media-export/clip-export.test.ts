@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { eq } from "drizzle-orm";
 
 import {
   closeTestDatabase,
@@ -165,6 +166,31 @@ describe("clip export jobs", () => {
     expect(download.filename).toBe("merged-3.mkv");
     expect(download.url).toContain("merged-3.mkv");
     expect(download.sizeBytes).toBe(4096);
+  });
+
+  it("copies an uploaded clip instead of merging it", async () => {
+    await testDb
+      .update(schema.videoClip)
+      .set({
+        sessionId: null,
+        sourceKind: "uploaded",
+        storageStem: "stem",
+        contentType: "video/mp4",
+        fileSizeBytes: 1234,
+        uploadStatus: "ready",
+      })
+      .where(eq(schema.videoClip.clipId, 7));
+    clipExportDeps.copyUploaded = mock(async () => ({
+      key: "stem/exports/clip-7.mp4",
+      sizeBytes: 1234,
+    }));
+
+    await startClipExport(7, testDb);
+    await Bun.sleep(20);
+
+    const state = await getClipExport(7, testDb);
+    expect(state).toMatchObject({ state: "ready", filename: "clip-7.mp4", sizeBytes: 1234 });
+    expect(clipExportDeps.mergeClip).not.toHaveBeenCalled();
   });
 
   it("keeps each job on its own scratch directory", async () => {

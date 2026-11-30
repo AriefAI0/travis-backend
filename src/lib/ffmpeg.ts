@@ -102,3 +102,76 @@ export const probeDurationSeconds = async (file: string, timeoutMs = 30_000) => 
     return null;
   }
 };
+
+// A probe answer reduced to what a clip row needs.
+export type VideoProbe = {
+  durationSec: number;
+  videoCodec: string | null;
+  container: string | null;
+};
+
+// A failed probe keeps the tail for the log; the route turns it into 409.
+export class VideoProbeError extends Error {
+  constructor(
+    message: string,
+    readonly detail: string | null = null,
+  ) {
+    super(message);
+    this.name = "VideoProbeError";
+  }
+}
+
+// flow: dict > streams > first video > finite duration > reduced answer
+export const parseVideoProbe = (raw: string): VideoProbe => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new VideoProbeError("ffprobe returned invalid json", raw.slice(-2000));
+  }
+
+  const body = parsed as {
+    format?: { duration?: string; format_name?: string };
+    streams?: Array<{ codec_type?: string; codec_name?: string }>;
+  };
+  const video = (body.streams ?? []).find((stream) => stream.codec_type === "video");
+  if (!video) throw new VideoProbeError("no video stream", raw.slice(-2000));
+
+  const durationSec = Number(body.format?.duration);
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    throw new VideoProbeError("invalid duration", raw.slice(-2000));
+  }
+
+  return {
+    durationSec,
+    videoCodec: typeof video.codec_name === "string" ? video.codec_name : null,
+    container: typeof body.format?.format_name === "string" ? body.format.format_name : null,
+  };
+};
+
+// Probes a presigned GET url so the server never downloads the whole file.
+export const probeUploadedVideo = async (url: string, timeoutMs = 30_000): Promise<VideoProbe> => {
+  let raw: string;
+  try {
+    raw = await runFfprobe(
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,format_name:stream=codec_type,codec_name",
+        "-of",
+        "json",
+        url,
+      ],
+      timeoutMs,
+    );
+  } catch (error) {
+    // the runner's message already carries the stderr tail
+    throw new VideoProbeError(
+      "ffprobe could not read the uploaded file",
+      error instanceof Error ? error.message : null,
+    );
+  }
+
+  return parseVideoProbe(raw);
+};

@@ -42,6 +42,26 @@ export const listResultImageRecordsByResultId = async (
   });
 
 /** Batched image fetch across many results (kills the sidebar/playback N+1). */
+// Every image row, any status: the draft dialog lists them all.
+export const listAllResultImageRecordsByResultId = async (
+  resultId: number,
+  database: DbOrTx = db,
+) =>
+  database.query.resultImage.findMany({
+    where: eq(resultImage.resultId, resultId),
+    orderBy: asc(resultImage.imageId),
+  });
+
+// Pending evidence only: what the resume card must re-upload.
+export const listPendingResultImagesByResultId = async (
+  resultId: number,
+  database: DbOrTx = db,
+) =>
+  database.query.resultImage.findMany({
+    where: and(eq(resultImage.resultId, resultId), eq(resultImage.status, "pending")),
+    orderBy: asc(resultImage.imageId),
+  });
+
 export const listResultImageRecordsByResultIds = async (
   resultIds: number[],
   database: DbOrTx = db,
@@ -54,6 +74,25 @@ export const listResultImageRecordsByResultIds = async (
     where: and(inArray(resultImage.resultId, resultIds), readyOnly),
     orderBy: [asc(resultImage.resultId), asc(resultImage.imageId)],
   });
+};
+
+// sidebar pending flag: which results still have an unfinished image upload
+export const listPendingImageResultIds = async (
+  resultIds: number[],
+  database: DbOrTx = db,
+): Promise<number[]> => {
+  if (resultIds.length === 0) {
+    return [];
+  }
+
+  const rows = await database
+    .selectDistinct({ resultId: resultImage.resultId })
+    .from(resultImage)
+    .where(
+      and(inArray(resultImage.resultId, resultIds), eq(resultImage.status, "pending")),
+    );
+
+  return rows.map((row) => row.resultId);
 };
 
 export const updateResultImageById = async (

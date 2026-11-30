@@ -1121,6 +1121,71 @@ export const clipEventMarkerInputSchema = z.object({
   positionMs: z.number().int().nonnegative(),
 });
 
+// upload-result create: a DRAFT result plus an optional whole-file manifest.
+// The payload is validated at submit, not here; files may land later via the
+// add-clip route. contentType drives the stored extension, closed list.
+const uploadedClipSchema = z.object({
+  fileName: z.string().min(1),
+  contentType: z.enum(["video/mp4", "video/x-matroska", "video/quicktime"]),
+  fileSizeBytes: z.number().int().positive(),
+});
+const uploadedImageSchema = z.object({
+  fileName: z.string().min(1),
+  contentType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  fileSizeBytes: z.number().int().positive(),
+});
+export const createUploadedResultSchema = z
+  .object({
+    projectId: id,
+    target: z.object({
+      kind: z.enum(["description", "part_code"]),
+      id,
+    }),
+    inspectionTypeCode: inspectionType,
+    resultClass: z.enum(["normal", "anomaly"]).default("normal"),
+    remarks: optionalText,
+    payload: z.unknown().optional(),
+    customValues: z.record(z.string(), z.unknown()).optional(),
+    clips: z.array(uploadedClipSchema).max(10).default([]),
+    images: z.array(uploadedImageSchema).max(50).default([]),
+  })
+  .strict();
+
+// one more clip on an existing draft, after the dialog already opened
+export const addUploadedClipSchema = uploadedClipSchema;
+
+// submit: the metadata commit that flips a draft visible
+export const submitUploadedResultSchema = z
+  .object({
+    payload: z.unknown(),
+    remarks: optionalText,
+    customValues: z.record(z.string(), z.unknown()).optional(),
+    resultClass: z.enum(["normal", "anomaly"]).optional(),
+  })
+  .strict();
+
+// Multipart finalize names the parts the client already uploaded.
+export const finalizeUploadedClipSchema = z
+  .object({
+    parts: z
+      .array(
+        z.object({
+          partNumber: z.number().int().min(1).max(10_000),
+          etag: z.string().min(1),
+        }),
+      )
+      .max(10_000)
+      .default([]),
+  })
+  .strict();
+
+// Part refresh is requested per batch while a large upload is still running.
+export const uploadedClipPartsSchema = z
+  .object({
+    partNumbers: z.array(z.number().int().min(1).max(10_000)).min(1).max(50),
+  })
+  .strict();
+
 export const stopInspectionSchema = z.object({
   remarks: optionalText,
   // typed detail payload — discriminated union checked in the service

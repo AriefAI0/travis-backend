@@ -75,6 +75,8 @@ export const exportRoutes = (database?: DbOrTx) => {
   const clipVisible = async (clipId: number, caller: Caller) => {
     const clip = await findVideoClipById(clipId, database);
     if (!clip) return false;
+    // uploaded clips have no session, so they cannot be traced to a project yet
+    if (clip.sessionId === null) return false;
     const session = await findSessionById(clip.sessionId, database);
     if (!session) return false;
     return (await findProjectById(session.projectId, caller.organizationId, database)) !== null;

@@ -45,6 +45,7 @@ const source = (
 
 const clipSource = (): ClipStillSource => ({
   clipId: 5,
+  sourceKind: "live",
   keyPrefix: CLIP_PREFIX,
   firstSegmentObjectKey: `${CLIP_PREFIX}/segments/0000000000.ts`,
 });
@@ -330,6 +331,38 @@ describe("clip still job", () => {
     expect(stored).toEqual([]);
   });
 
+  test("reads an uploaded clip from its presigned url, not a segment", async () => {
+    const calls: string[][] = [];
+    let attempt = 0;
+    const { deps, stored, clipStills, fetched } = fakeDeps(null, {
+      loadClipSource: async () => ({
+        clipId: 5,
+        sourceKind: "uploaded",
+        keyPrefix: `${CLIP_PREFIX}/clip-5`,
+        objectUrl: "http://minio/clip.mp4?sig=1",
+        durationMs: 8_000,
+      }),
+      runFfmpeg: async (_command, args) => {
+        calls.push(args);
+        // quarter seek finds nothing, the 1 s fallback writes the frame
+        if (attempt++ === 0) throw new Error("no frame at 25%");
+        await Bun.write(args.at(-1)!, new Uint8Array([0xff, 0xd8, 0xff]));
+      },
+    });
+
+    const result = await runClipStillJob(5, deps);
+
+    expect(result).toEqual({ clipId: 5, stillStored: true, skipped: false });
+    expect(fetched).toEqual([]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("http://minio/clip.mp4?sig=1");
+    expect(calls[0]![calls[0]!.indexOf("-i") - 2]).toBe("-ss");
+    expect(stored).toEqual([{ key: `${CLIP_PREFIX}/clip-5/thumbnail.jpg`, size: 3 }]);
+    expect(clipStills).toEqual([
+      { clipId: 5, thumbnailKey: `${CLIP_PREFIX}/clip-5/thumbnail.jpg` },
+    ]);
+  });
+
   test("a frame that cannot be read leaves no key on the clip", async () => {
     const { deps, clipStills } = fakeDeps(null, {
       loadClipSource: async () => clipSource(),
@@ -341,6 +374,27 @@ describe("clip still job", () => {
     const result = await runClipStillJob(5, deps);
 
     expect(result).toEqual({ clipId: 5, stillStored: false, skipped: false });
+    expect(clipStills).toEqual([]);
+  });
+
+  test("keeps the key null when every uploaded seek fails", async () => {
+    const { deps, stored, clipStills } = fakeDeps(null, {
+      loadClipSource: async () => ({
+        clipId: 5,
+        sourceKind: "uploaded",
+        keyPrefix: `${CLIP_PREFIX}/clip-5`,
+        objectUrl: "http://minio/clip.mp4?sig=1",
+        durationMs: 8_000,
+      }),
+      runFfmpeg: async () => {
+        throw new Error("ffmpeg exited 1: moov atom not found");
+      },
+    });
+
+    const result = await runClipStillJob(5, deps);
+
+    expect(result).toEqual({ clipId: 5, stillStored: false, skipped: false });
+    expect(stored).toEqual([]);
     expect(clipStills).toEqual([]);
   });
 });

@@ -1818,6 +1818,141 @@ export const getCgbDetailByResultId = async (
    RISER readback
    ========================================================= */
 
+/* =========================================================
+   Batched datasheet detail maps (ticked generation)
+   ========================================================= */
+
+// load all CP/FMD/SCOUR details for a result-id set in one query each
+export const listCpDetailsByResultIds = async (
+  resultIds: number[],
+  database?: DbOrTx,
+): Promise<Map<number, CpDetail>> => {
+  const rows = await listResultCpByResultIds(resultIds, database);
+  return new Map(
+    [...rows.values()].map((row) => [
+      row.resultId,
+      {
+        ...row,
+        createdAt: toIsoString(row.createdAt),
+        updatedAt: toIsoString(row.updatedAt),
+      },
+    ]),
+  );
+};
+
+export const listFmdDetailsByResultIds = async (
+  resultIds: number[],
+  database?: DbOrTx,
+): Promise<Map<number, FmdDetail>> => {
+  const rows = await listResultFmdByResultIds(resultIds, database);
+  return new Map(
+    [...rows.values()].map((row) => [
+      row.resultId,
+      {
+        ...row,
+        createdAt: toIsoString(row.createdAt),
+        updatedAt: toIsoString(row.updatedAt),
+      },
+    ]),
+  );
+};
+
+export const listScourDetailsByResultIds = async (
+  resultIds: number[],
+  database?: DbOrTx,
+): Promise<Map<number, ScourDetail>> => {
+  const rows = await listResultScourByResultIds(resultIds, database);
+  return new Map(
+    [...rows.values()].map((row) => [
+      row.resultId,
+      {
+        ...row,
+        createdAt: toIsoString(row.createdAt),
+        updatedAt: toIsoString(row.updatedAt),
+      },
+    ]),
+  );
+};
+
+// GVI detail map: gvi row + cp findings, MGI omitted (unused by datasheets)
+export const listGviDetailsByResultIds = async (
+  resultIds: number[],
+  database?: DbOrTx,
+): Promise<Map<number, GviDetail>> => {
+  const [gviRows, findingRows] = await Promise.all([
+    listResultGviByResultIds(resultIds, database),
+    listResultGviFindingsByResultGviIds(resultIds, database),
+  ]);
+
+  const details = new Map<number, GviDetail>();
+  for (const gvi of gviRows.values()) {
+    details.set(gvi.resultId, {
+      resultId: gvi.resultId,
+      depthEl: gvi.depthEl,
+      condition: gvi.condition,
+      createdAt: toIsoString(gvi.createdAt),
+      updatedAt: toIsoString(gvi.updatedAt),
+      cpFindings: (findingRows.get(gvi.resultId) ?? []).map((finding) => ({
+        ...finding,
+        createdAt: toIsoString(finding.createdAt),
+        updatedAt: toIsoString(finding.updatedAt),
+      })),
+      mgi: null,
+    });
+  }
+
+  return details;
+};
+
+// CVI detail map: cvi row + positions + cp findings, grouped per result
+export const listCviDetailsByResultIds = async (
+  resultIds: number[],
+  database?: DbOrTx,
+): Promise<Map<number, CviDetail>> => {
+  const [cviRows, positionRows, findingRows] = await Promise.all([
+    listResultCviByResultIds(resultIds, database),
+    listResultCviPositionsByResultIds(resultIds, database),
+    listResultCviFindingsByResultIds(resultIds, database),
+  ]);
+
+  const details = new Map<number, CviDetail>();
+  for (const cvi of cviRows.values()) {
+    const positions = positionRows.get(cvi.resultId) ?? [];
+    const members = (['chord', 'brace'] as const).map((memberType) => ({
+      memberType,
+      positions: positions
+        .filter((position) => position.memberType === memberType)
+        .map(({ clockPosition, utMm, findings, sortOrder, createdAt }) => ({
+          clockPosition,
+          utMm,
+          findings,
+          sortOrder,
+          createdAt: toIsoString(createdAt),
+        })),
+    }));
+
+    details.set(cvi.resultId, {
+      ...cvi,
+      members,
+      cpFindings: (findingRows.get(cvi.resultId) ?? []).map(
+        ({ findingId, resultId, value, remark, sortOrder, createdAt, updatedAt }) => ({
+          findingId,
+          resultId,
+          value,
+          remark,
+          sortOrder,
+          createdAt: toIsoString(createdAt),
+          updatedAt: toIsoString(updatedAt),
+        }),
+      ),
+      createdAt: toIsoString(cvi.createdAt),
+      updatedAt: toIsoString(cvi.updatedAt),
+    });
+  }
+
+  return details;
+};
+
 export const getRiserDetailByResultId = async (
   resultId: number,
   database?: DbOrTx,

@@ -503,8 +503,13 @@ export const result = pgTable(
       { onDelete: "cascade" }
     ),
 
-    // per-session ordinal, assigned max+1 at creation
-    displayNumber: integer("display_number").notNull(),
+    // per-session ordinal, assigned max+1 at creation; null on uploaded
+    // results — they sit outside session numbering
+    displayNumber: integer("display_number"),
+
+    // true until the admin submits an uploaded result: drafts stay hidden
+    // from every read surface until then
+    isDraft: boolean("is_draft").notNull().default(false),
 
     remarks: text("remarks"),
 
@@ -1221,6 +1226,16 @@ export const timelineThumbnail = pgTable(
 /* =========================================================
    VIDEO CLIP (one per capture admission — a result may hold several)
 ========================================================= */
+// where the bytes come from: live capture vs an admin whole-file upload
+export const videoClipSource = pgEnum("video_clip_source", ["live", "uploaded"]);
+
+// an uploaded clip is pending until its multipart upload finalizes
+export const videoClipUploadStatus = pgEnum("video_clip_upload_status", [
+  "pending",
+  "ready",
+  "failed",
+]);
+
 export const videoClip = pgTable(
   "video_clip",
   {
@@ -1230,10 +1245,25 @@ export const videoClip = pgTable(
       .notNull()
       .references(() => result.resultId, { onDelete: "cascade" }),
 
-    // cascade: a project teardown drops the session, so its clips follow
-    sessionId: integer("session_id")
-      .notNull()
-      .references(() => session.sessionId, { onDelete: "cascade" }),
+    sourceKind: videoClipSource("source_kind").notNull().default("live"),
+
+    // cascade: a project teardown drops the session, so its clips follow.
+    // Null on uploaded clips: they belong to the result, not a recording.
+    sessionId: integer("session_id").references(() => session.sessionId, {
+      onDelete: "cascade",
+    }),
+
+    // uploaded clips only: stem plus the facts the playback path needs
+    storageStem: text("storage_stem"),
+    contentType: text("content_type"),
+    fileSizeBytes: bigint("file_size_bytes", { mode: "number" }),
+    // original name as picked, kept for downloads and player labels
+    originalFileName: text("original_file_name"),
+    // ffprobe verdict: can Chromium's <video> decode this file
+    browserPlayable: boolean("browser_playable"),
+    // live clips are ready at insert; an upload waits for finalize
+    uploadStatus: videoClipUploadStatus("upload_status").notNull().default("ready"),
+    multipartUploadId: text("multipart_upload_id"),
 
     startOffsetMs: integer("start_offset_ms").notNull(),
     endOffsetMs: integer("end_offset_ms"),
@@ -1245,6 +1275,16 @@ export const videoClip = pgTable(
   (table) => ({
     idxVideoClipResultId: index("idx_video_clip_result_id").on(table.resultId),
     idxVideoClipSessionId: index("idx_video_clip_session_id").on(table.sessionId),
+    // session XOR storage: live rows stream from a session, uploads from a key
+    videoClipSessionCheck: check(
+      "video_clip_session_check",
+      sql`(${table.sourceKind} = 'live' AND ${table.sessionId} IS NOT NULL)
+       OR (${table.sourceKind} = 'uploaded' AND ${table.sessionId} IS NULL)`,
+    ),
+    // cleanup sweep scans only rows that are still uploading
+    idxVideoClipPendingCleanup: index("idx_video_clip_pending_cleanup")
+      .on(table.uploadStatus, table.lastUpdatedAt)
+      .where(sql`${table.uploadStatus} = 'pending'`),
   })
 );
 
@@ -1299,9 +1339,16 @@ export const resultImage = pgTable(
     // operator snapshots are ready at insert; admin uploads wait for finalize
     status: resultImageStatus("status").notNull().default("ready"),
     remarks: text("remarks"),
+    lastUpdatedAt: timestamp("last_updated_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
   },
   (table) => ({
     idxResultImageResultId: index("idx_result_image_result_id").on(table.resultId),
+    // cleanup sweep scans only rows that are still uploading
+    idxResultImagePendingCleanup: index("idx_result_image_pending_cleanup")
+      .on(table.status, table.lastUpdatedAt)
+      .where(sql`${table.status} = 'pending'`),
   })
 );
 
