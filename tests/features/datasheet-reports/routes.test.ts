@@ -172,6 +172,51 @@ describe("datasheet reports", () => {
     expect(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString()).toBe("%PDF");
   }, 60_000);
 
+  it("previews pending planned targets as Not completed rows and counts them", async () => {
+    await seed();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      descriptionId: 100,
+      inspectionTypeCode: "GVI",
+    });
+
+    const body = await readData<{
+      counts: Record<string, number>;
+      preview: { columns: string[]; rows: Record<string, string>[] } | null;
+    }>(
+      await preview({ kind: "GVI", targets: ["description:100", "partCode:300"] }),
+    );
+
+    expect(body.counts.GVI).toBe(2);
+    // description:100 ranks before partCode:300 in the tree, placeholder first
+    expect(body.preview?.rows.map((row) => row.remarks)).toEqual([
+      "Not completed",
+      "looks fine",
+    ]);
+  });
+
+  it("generates a sheet whose document carries the pending mark", async () => {
+    await seed();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      descriptionId: 100,
+      inspectionTypeCode: "GVI",
+    });
+
+    const { datasheetId } = await readData<DatasheetBody>(
+      await generate({ kind: "GVI", targets: ["description:100", "partCode:300"] }),
+    );
+    const row = await waitForRender(datasheetId);
+    expect(row.status).toBe("ready");
+
+    const docx = await authRequest(`/api/v1/datasheets/${datasheetId}/docx`);
+    const xml = new PizZip(Buffer.from(await docx.arrayBuffer()))
+      .file("word/document.xml")
+      .asText() as string;
+    expect(xml).toContain("Not completed");
+    expect(xml).toContain("Leg A");
+  }, 30_000);
+
   it("keeps the document when the PDF conversion failed", async () => {
     await seed();
 

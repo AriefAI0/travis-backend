@@ -85,7 +85,7 @@ describe("datasheet data", () => {
     );
 
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "Leg A",
       component_type: "",
       condition: "Visual Damage",
@@ -132,7 +132,7 @@ describe("datasheet data", () => {
     const table = await gatherDatasheet(1, "CP_MEMBER", targets("partCode:300"), testOrgId, testDb);
 
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "P1",
       cp_contact: "-950",
       cp_proximity: "-921",
@@ -156,7 +156,7 @@ describe("datasheet data", () => {
 
     // a point with no reading and no remark makes no row
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "P1",
       wall_mm: "22.5",
       clock_12: "20.1",
@@ -272,6 +272,85 @@ describe("datasheet data", () => {
     const table = await previewDatasheet(1, "SCOUR", targets("partCode:300"), testOrgId, testDb, 10);
     expect(table.rows).toHaveLength(1);
     expect(table.columns).toContain("dim_a");
+  });
+
+  it("renders a Not completed placeholder for a ticked planned target with no result", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("partCode:300"), testOrgId, testDb);
+
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!).toMatchObject({ component_id: "P1", remarks: "Not completed" });
+    expect(counts.GVI).toBe(1);
+  });
+
+  it("drops the placeholder once a result covers the planned target", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+    await addResult({ resultId: 5001, type: "GVI", partCodeId: 300, remarks: "done" });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!.remarks).toBe("done");
+  });
+
+  it("leaves unticked planned targets off the sheet and out of the counts", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(1, "GVI", targets("description:100"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("description:100"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(0);
+    expect(counts.GVI).toBe(0);
+  });
+
+  it("slots the placeholder after the same-rank result, in tree order", async () => {
+    await seedTree();
+    await addResult({ resultId: 5001, type: "GVI", descriptionId: 100 });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(
+      1,
+      "GVI",
+      targets("description:100", "partCode:300"),
+      testOrgId,
+      testDb,
+    );
+    expect(table.rows.map((row) => row.component_id)).toEqual(["Leg A", "P1"]);
+    expect(table.rows[1]!.remarks).toBe("Not completed");
+  });
+
+  it("marks a pending SCOUR target in its first column", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "SCOUR",
+    });
+
+    const table = await gatherDatasheet(1, "SCOUR", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!.location_leg1).toBe("Not completed");
   });
 
   it("gathers a full sheet past the old 500 cap with batched reads", async () => {

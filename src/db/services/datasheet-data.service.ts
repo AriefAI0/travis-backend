@@ -11,6 +11,7 @@ import {
   type InspectionTypeCode,
 } from "../../types/api";
 import { listResultRecordsByTargetIds } from "../repositories/result.repository";
+import { listPlannedInspectionRecordsByProjectId } from "../repositories/planned-inspection.repository";
 import { getProjectById } from "./project.service";
 import { listSessionsByIds } from "./session.service";
 import { listProjectTaskStructureTree } from "./task-structure.service";
@@ -316,7 +317,11 @@ export const loadTargets = async (
     (record) => record.projectId === projectId && record.inspectionTypeCode !== "RA",
   );
   const { byDescriptionId, byPartCodeId, order } = collectTargets(groups);
-  const rank = new Map(order.map((key, index) => [key, index]));
+  // the report path keys part codes as `part_code:`; this module spells it
+  // `partCode:` — translate once so rank lookups line up
+  const rank = new Map(
+    order.map((key, index) => [key.replace("part_code:", "partCode:"), index]),
+  );
 
   // tree order first, then the order the rows were created
   const keyOf = (record: (typeof results)[number]) =>
@@ -325,7 +330,83 @@ export const loadTargets = async (
     (a, b) => (rank.get(keyOf(a)) ?? Number.MAX_SAFE_INTEGER) - (rank.get(keyOf(b)) ?? Number.MAX_SAFE_INTEGER),
   );
 
-  return { project, sorted, byDescriptionId, byPartCodeId, keyOf };
+  return { project, sorted, byDescriptionId, byPartCodeId, keyOf, rank };
+};
+
+// Planned-but-resultless targets per inspection type, restricted to the
+// ticked set. flow: planned rows > ticked keys > minus targets with results
+const pendingKeysByType = async (
+  projectId: number,
+  targets: DatasheetTargets,
+  records: Awaited<ReturnType<typeof listResultRecordsByTargetIds>>,
+  database?: DbOrTx,
+): Promise<Map<InspectionTypeCode, string[]>> => {
+  const planned = await listPlannedInspectionRecordsByProjectId(projectId, database);
+  const ticked = new Set([
+    ...targets.descriptionIds.map((id) => `description:${id}`),
+    ...targets.partCodeIds.map((id) => `partCode:${id}`),
+  ]);
+
+  // a result completes the target under either id spelling it carries
+  const done = new Map<InspectionTypeCode, Set<string>>();
+  for (const record of records) {
+    const keys = done.get(record.inspectionTypeCode) ?? new Set<string>();
+    if (record.descriptionId !== null) keys.add(`description:${record.descriptionId}`);
+    if (record.partCodeId !== null) keys.add(`partCode:${record.partCodeId}`);
+    done.set(record.inspectionTypeCode, keys);
+  }
+
+  const pending = new Map<InspectionTypeCode, string[]>();
+  for (const row of planned) {
+    const key =
+      row.descriptionId !== null
+        ? `description:${row.descriptionId}`
+        : `partCode:${row.partCodeId}`;
+    if (!ticked.has(key)) continue;
+    if (done.get(row.inspectionTypeCode)?.has(key)) continue;
+
+    const keys = pending.get(row.inspectionTypeCode) ?? [];
+    keys.push(key);
+    pending.set(row.inspectionTypeCode, keys);
+  }
+
+  return pending;
+};
+
+// Label for a pending target key, empty when the target left the tree.
+const labelForPending = (key: string, byDescriptionId: Map<number, TargetLabel>, byPartCodeId: Map<number, TargetLabel>) =>
+  key.startsWith("description:")
+    ? byDescriptionId.get(Number(key.slice("description:".length)))
+    : byPartCodeId.get(Number(key.slice("partCode:".length)));
+
+const NOT_COMPLETED = "Not completed";
+
+// Placeholder row for a ticked planned target with no result: the mark sits in
+// the remarks column, or the kind's first column when it has none.
+const placeholderRow = (kind: DatasheetKind, label: TargetLabel): Record<string, string> => {
+  const id = componentId(label);
+  switch (kind) {
+    case "GVI":
+      return { component_id: id, component_type: label.type_code, depth_el: "", condition: "", remarks: NOT_COMPLETED };
+    case "CP_ANODE":
+      return {
+        component_id: id, anode_type: "", voltage_mv: "", depletion: "", anode_width: "",
+        anode_height: "", anode_length: "", widest_pit: "", deepest_pit: "", remarks: NOT_COMPLETED,
+      };
+    case "CP_MEMBER":
+      return { component_id: id, cp_contact: "", cp_proximity: "", depth_el: "", remarks: NOT_COMPLETED };
+    case "FMD":
+      return { component_id: id, component_type: label.type_code, depth_el: NOT_COMPLETED, initial_attempt: "", additional_attempt_1: "", additional_attempt_2: "", additional_attempt_3: "" };
+    case "SCOUR":
+      return {
+        location_leg1: NOT_COMPLETED, dim_a: "", dim_b: "", dim_c: "", exp_leg1: "",
+        height_exp_leg1: "", location_leg2: "", exp_leg2: "", height_exp_leg2: "",
+      };
+    case "UT":
+      return { component_id: id, wall_mm: "", clock_12: "", clock_3: "", clock_6: "", clock_9: "", remarks: NOT_COMPLETED };
+    case "DVI":
+      return { component_id: id, cp_mv: "", wall_mm: "", clock_12: "", clock_3: "", clock_6: "", clock_9: "", remarks: NOT_COMPLETED };
+  }
 };
 
 // Every card's count for the picked targets, so the dialog draws once.
@@ -336,6 +417,7 @@ export const countDatasheetResults = async (
   database?: DbOrTx,
 ): Promise<Record<DatasheetKind, number>> => {
   const { sorted } = await loadTargets(projectId, targets, organizationId, database);
+  const pending = await pendingKeysByType(projectId, targets, sorted, database);
 
   const counts = Object.fromEntries(DATASHEET_KINDS.map((kind) => [kind, 0])) as Record<
     DatasheetKind,
@@ -345,6 +427,10 @@ export const countDatasheetResults = async (
     for (const kind of DATASHEET_KINDS) {
       if (KIND_SPECS[kind].type === record.inspectionTypeCode) counts[kind]++;
     }
+  }
+  // planned-but-resultless ticked targets count too, so a card shows its gaps
+  for (const kind of DATASHEET_KINDS) {
+    counts[kind] += pending.get(KIND_SPECS[kind].type)?.length ?? 0;
   }
   return counts;
 };
@@ -359,7 +445,7 @@ export const gatherDatasheet = async (
   database?: DbOrTx,
   maxRows = Number.POSITIVE_INFINITY,
 ): Promise<DatasheetTable> => {
-  const { project, sorted, byDescriptionId, byPartCodeId } = await loadTargets(
+  const { project, sorted, byDescriptionId, byPartCodeId, keyOf, rank } = await loadTargets(
     projectId,
     targets,
     organizationId,
@@ -369,6 +455,10 @@ export const gatherDatasheet = async (
   const spec = KIND_SPECS[kind];
   const picked = sorted.filter((record) => record.inspectionTypeCode === spec.type);
   const pickedIds = picked.map((record) => record.resultId);
+
+  // planned targets ticked but still resultless: they render as placeholders
+  const pendingKeys =
+    (await pendingKeysByType(projectId, targets, sorted, database)).get(spec.type) ?? [];
 
   // one batched detail map for the sheet's inspection type
   const [gviDetails, cviDetails, cpDetails, fmdDetails, scourDetails] = await Promise.all([
@@ -405,8 +495,27 @@ export const gatherDatasheet = async (
     }
   };
 
-  for (const record of picked) {
+  // result records and pending placeholders, both slotted by tree rank;
+  // a record wins over a placeholder at the same rank (stable sort)
+  const entries: Array<{
+    rank: number;
+    record?: (typeof picked)[number];
+    pendingKey?: string;
+  }> = [
+    ...picked.map((record) => ({ rank: rank.get(keyOf(record)) ?? Number.MAX_SAFE_INTEGER, record })),
+    ...pendingKeys.map((pendingKey) => ({ rank: rank.get(pendingKey) ?? Number.MAX_SAFE_INTEGER, pendingKey })),
+  ].sort((a, b) => a.rank - b.rank);
+
+  for (const entry of entries) {
     if (rows.length >= maxRows) break;
+
+    if (entry.pendingKey) {
+      const label = labelForPending(entry.pendingKey, byDescriptionId, byPartCodeId);
+      rows.push(placeholderRow(kind, label ?? EMPTY_LABEL));
+      continue;
+    }
+
+    const record = entry.record!;
     const label =
       record.descriptionId !== null
         ? byDescriptionId.get(record.descriptionId)
