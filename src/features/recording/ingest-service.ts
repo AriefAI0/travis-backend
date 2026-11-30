@@ -201,7 +201,8 @@ const admitClip = async (input: AdmitClipInput, tx: DbOrTx): Promise<IngestAdmis
     projectTitle: project.title,
     displayNumber: session.displayNumber ?? session.sessionId,
     startEpoch: session.startEpoch ?? Math.floor(Date.now() / 1000),
-    resultNumber: result.displayNumber,
+    // session rows always carry their ordinal; null is the uploaded-draft case
+    resultNumber: result.displayNumber ?? 0,
     itemLabel: targetLabel,
     inspectionType: result.inspectionTypeCode,
     clipId: clip.clipId,

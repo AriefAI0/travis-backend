@@ -42,6 +42,16 @@ export const listResultImageRecordsByResultId = async (
   });
 
 /** Batched image fetch across many results (kills the sidebar/playback N+1). */
+// Every image row, any status: the draft dialog lists them all.
+export const listAllResultImageRecordsByResultId = async (
+  resultId: number,
+  database: DbOrTx = db,
+) =>
+  database.query.resultImage.findMany({
+    where: eq(resultImage.resultId, resultId),
+    orderBy: asc(resultImage.imageId),
+  });
+
 // Pending evidence only: what the resume card must re-upload.
 export const listPendingResultImagesByResultId = async (
   resultId: number,

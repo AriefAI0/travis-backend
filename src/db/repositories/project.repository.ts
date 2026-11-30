@@ -165,7 +165,8 @@ export const listProjectDashboardRows = async (
       .innerJoin(taskGroup, eq(taskGroup.taskGroupId, taskCode.taskGroupId))
       .groupBy(taskGroup.projectId),
 
-    // a target counts as done once it has a finished (stopped) inspection
+    // a target counts as done once it has a finished (stopped) inspection;
+    // drafts never count until submit
     database
       .select({
         projectId: result.projectId,
@@ -174,7 +175,7 @@ export const listProjectDashboardRows = async (
         ),
       })
       .from(result)
-      .where(isNotNull(result.masterEndMs))
+      .where(and(isNotNull(result.masterEndMs), eq(result.isDraft, false)))
       .groupBy(result.projectId),
   ]);
 

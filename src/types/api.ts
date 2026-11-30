@@ -1121,8 +1121,9 @@ export const clipEventMarkerInputSchema = z.object({
   positionMs: z.number().int().nonnegative(),
 });
 
-// upload-result create: a sessionless result plus the whole-file manifest.
-// contentType drives the stored extension, so both sides are closed lists.
+// upload-result create: a DRAFT result plus an optional whole-file manifest.
+// The payload is validated at submit, not here; files may land later via the
+// add-clip route. contentType drives the stored extension, closed list.
 const uploadedClipSchema = z.object({
   fileName: z.string().min(1),
   contentType: z.enum(["video/mp4", "video/x-matroska", "video/quicktime"]),
@@ -1143,15 +1144,25 @@ export const createUploadedResultSchema = z
     inspectionTypeCode: inspectionType,
     resultClass: z.enum(["normal", "anomaly"]).default("normal"),
     remarks: optionalText,
-    payload: z.unknown(),
+    payload: z.unknown().optional(),
     customValues: z.record(z.string(), z.unknown()).optional(),
     clips: z.array(uploadedClipSchema).max(10).default([]),
     images: z.array(uploadedImageSchema).max(50).default([]),
   })
-  .strict()
-  .refine((v) => v.clips.length + v.images.length > 0, {
-    message: "at least one clip or image is required",
-  });
+  .strict();
+
+// one more clip on an existing draft, after the dialog already opened
+export const addUploadedClipSchema = uploadedClipSchema;
+
+// submit: the metadata commit that flips a draft visible
+export const submitUploadedResultSchema = z
+  .object({
+    payload: z.unknown(),
+    remarks: optionalText,
+    customValues: z.record(z.string(), z.unknown()).optional(),
+    resultClass: z.enum(["normal", "anomaly"]).optional(),
+  })
+  .strict();
 
 // Multipart finalize names the parts the client already uploaded.
 export const finalizeUploadedClipSchema = z

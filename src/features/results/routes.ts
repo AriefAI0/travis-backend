@@ -31,10 +31,14 @@ import {
 } from "../../db/services/result-image.service";
 import { listSessionRecordingsByProjectId } from "../../db/services/video.service";
 import {
+  addUploadedClipToDraft,
+  discardUploadedDraft,
   finalizeUploadedClip,
   getUploadedClipPlayUrl,
   getUploadedResultState,
   mintUploadedClipParts,
+  removeUploadedClipFromDraft,
+  submitUploadedResult,
 } from "../../db/services/uploaded-result.service";
 import { getTargetResultSidebar, getTargetResultsBatch } from "../../db/services/target-results.service";
 import { projectIdOfTarget } from "../../db/services/task-structure.service";
@@ -55,10 +59,12 @@ import { parseBody, parseId } from "../../lib/parse";
 import { ok } from "../../lib/response";
 import {
   createResultImageSchema,
+  addUploadedClipSchema,
   finalizeUploadedClipSchema,
   permanentRemoveImageSchema,
   resultCorrectionSchema,
   resultIdsSchema,
+  submitUploadedResultSchema,
   targetIdsSchema,
   uploadedClipPartsSchema,
 } from "../../types/api";
@@ -192,10 +198,18 @@ export const resultRoutes = (database?: DbOrTx) => {
   );
 
   /* ---------- per-result reads ---------- */
-  // clips + images for one result; always arrays, never 404
+  // clips + images for one result; always arrays, never 404. A draft reads
+  // as empty — only the upload dialog (admin) sees its pending files.
   routes.get("/api/v1/results/:id/evidence", requireCan("read", "Result"), async (c) => {
     const resultId = parseId(c, "id");
-    if (!(await resultVisible(resultId, callerOf(c)))) return ok(c, { clips: [], images: [] });
+    const row = await getResultById(resultId, database);
+    if (
+      row === null ||
+      row.isDraft ||
+      !(await projectVisible(row.projectId, callerOf(c)))
+    ) {
+      return ok(c, { clips: [], images: [] });
+    }
 
     return ok(c, await getResultEvidence(resultId, database));
   });
@@ -309,7 +323,7 @@ export const resultRoutes = (database?: DbOrTx) => {
     return ok(c, await finalizeUploadedClip(clipId, body.parts, callerOf(c), database));
   });
 
-  // Resume read: pending rows and freshly minted tickets.
+  // Draft state: every file's status plus fresh tickets for pending rows.
   routes.get("/api/v1/results/:resultId/upload-state", guard, async (c) => {
     const resultId = parseId(c, "resultId");
     requireAdministrator(c);
@@ -317,10 +331,50 @@ export const resultRoutes = (database?: DbOrTx) => {
   });
 
   // Playback link for a finished upload; pending rows answer 409.
+  // ?download=1 names the file the browser saves (original name).
   routes.get("/api/v1/clips/:clipId/play-url", guard, async (c) => {
     const clipId = parseId(c, "clipId");
     requireAdministrator(c);
-    return ok(c, await getUploadedClipPlayUrl(clipId, callerOf(c), database));
+    return ok(
+      c,
+      await getUploadedClipPlayUrl(
+        clipId,
+        callerOf(c),
+        database,
+        { download: c.req.query("download") === "1" },
+      ),
+    );
+  });
+
+  // One more clip on an open draft: stub row + upload ticket.
+  routes.post("/api/v1/results/:resultId/clips", guard, async (c) => {
+    const resultId = parseId(c, "resultId");
+    requireAdministrator(c);
+    const body = await parseBody(c, addUploadedClipSchema);
+    return ok(c, await addUploadedClipToDraft(resultId, body, callerOf(c), database), 201);
+  });
+
+  // Remove one clip from a draft: aborts its multipart, drops object + row.
+  routes.delete("/api/v1/clips/:clipId", guard, async (c) => {
+    const clipId = parseId(c, "clipId");
+    requireAdministrator(c);
+    return ok(c, await removeUploadedClipFromDraft(clipId, callerOf(c), database));
+  });
+
+  // Submit: validates the payload, requires every file ready, flips the
+  // draft visible. Not idempotent — a second call answers 409.
+  routes.post("/api/v1/results/:resultId/submit", guard, async (c) => {
+    const resultId = parseId(c, "resultId");
+    requireAdministrator(c);
+    const body = await parseBody(c, submitUploadedResultSchema);
+    return ok(c, await submitUploadedResult(resultId, body, callerOf(c), database));
+  });
+
+  // Discard a draft: aborts multiparts, deletes objects, deletes rows.
+  routes.delete("/api/v1/results/:resultId", guard, async (c) => {
+    const resultId = parseId(c, "resultId");
+    requireAdministrator(c);
+    return ok(c, await discardUploadedDraft(resultId, callerOf(c), database));
   });
 
   // Multi-hour uploads re-mint part URLs instead of stretching one TTL.

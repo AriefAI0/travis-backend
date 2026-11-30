@@ -66,7 +66,7 @@ const resolveImageStem = async (
     descriptionId: number | null;
     partCodeId: number | null;
     resultId: number;
-    displayNumber: number;
+    displayNumber: number | null;
     inspectionTypeCode: string;
     isRa: boolean;
     createdAt: Date;
@@ -120,11 +120,12 @@ const resolveImageStem = async (
     displayNumber: session.displayNumber ?? session.sessionId,
     // the session carries the master anchors; fall back to its creation
     startEpoch: session.startEpoch ?? Math.floor(session.createdAt.getTime() / 1000),
-    resultNumber: resultRow.displayNumber,
+    // session rows always carry their ordinal; null is the uploaded-draft case
+    resultNumber: resultRow.displayNumber ?? 0,
     itemLabel: targetLabel,
     clip: clip
       ? {
-          resultNumber: resultRow.displayNumber,
+          resultNumber: resultRow.displayNumber ?? 0,
           itemLabel: targetLabel,
           inspectionType: resultRow.inspectionTypeCode,
         }

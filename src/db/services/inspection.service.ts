@@ -502,7 +502,7 @@ export type SessionInspectionRow = {
   resultId: number;
   inspectionTypeCode: InspectionTypeCode;
   layer: number;
-  displayNumber: number;
+  displayNumber: number | null;
   remarks: string | null;
   masterStartMs: number | null;
   masterEndMs: number | null;

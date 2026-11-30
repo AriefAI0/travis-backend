@@ -503,8 +503,13 @@ export const result = pgTable(
       { onDelete: "cascade" }
     ),
 
-    // per-session ordinal, assigned max+1 at creation
-    displayNumber: integer("display_number").notNull(),
+    // per-session ordinal, assigned max+1 at creation; null on uploaded
+    // results — they sit outside session numbering
+    displayNumber: integer("display_number"),
+
+    // true until the admin submits an uploaded result: drafts stay hidden
+    // from every read surface until then
+    isDraft: boolean("is_draft").notNull().default(false),
 
     remarks: text("remarks"),
 
@@ -1252,6 +1257,10 @@ export const videoClip = pgTable(
     storageStem: text("storage_stem"),
     contentType: text("content_type"),
     fileSizeBytes: bigint("file_size_bytes", { mode: "number" }),
+    // original name as picked, kept for downloads and player labels
+    originalFileName: text("original_file_name"),
+    // ffprobe verdict: can Chromium's <video> decode this file
+    browserPlayable: boolean("browser_playable"),
     // live clips are ready at insert; an upload waits for finalize
     uploadStatus: videoClipUploadStatus("upload_status").notNull().default("ready"),
     multipartUploadId: text("multipart_upload_id"),
