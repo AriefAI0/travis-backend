@@ -497,6 +497,8 @@ const EMPTY_LABEL: TargetLabel = {
 export const collectTargets = (groups: Awaited<ReturnType<typeof listProjectTaskStructureTree>>) => {
   const byDescriptionId = new Map<number, TargetLabel>();
   const byPartCodeId = new Map<number, TargetLabel>();
+  // part code > owning description, for the parted rule below
+  const partOwner = new Map<number, number>();
   const order: string[] = [];
 
   for (const group of groups) {
@@ -513,6 +515,7 @@ export const collectTargets = (groups: Awaited<ReturnType<typeof listProjectTask
 
         for (const typeNode of descriptionNode.types) {
           for (const partCodeNode of typeNode.partCodes) {
+            partOwner.set(partCodeNode.partCodeId, descriptionNode.descriptionId);
             byPartCodeId.set(partCodeNode.partCodeId, {
               task_group: group.code,
               task_code: taskCode.code,
@@ -528,7 +531,7 @@ export const collectTargets = (groups: Awaited<ReturnType<typeof listProjectTask
     }
   }
 
-  return { byDescriptionId, byPartCodeId, order };
+  return { byDescriptionId, byPartCodeId, order, partOwner };
 };
 
 // Group results under the target id they hang off (description XOR part code).
