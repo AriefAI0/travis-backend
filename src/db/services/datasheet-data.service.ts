@@ -436,7 +436,9 @@ export const countDatasheetResults = async (
   organizationId: number,
   database?: DbOrTx,
 ): Promise<Record<DatasheetKind, number>> => {
-  const { sorted, partOwner } = await loadTargets(projectId, targets, organizationId, database);
+  const { sorted, byDescriptionId, byPartCodeId, partOwner } = await loadTargets(
+    projectId, targets, organizationId, database,
+  );
   const pending = await pendingKeysByType(projectId, targets, sorted, partOwner, database);
 
   const counts = Object.fromEntries(DATASHEET_KINDS.map((kind) => [kind, 0])) as Record<
@@ -449,9 +451,13 @@ export const countDatasheetResults = async (
       if (KIND_SPECS[kind].type === record.inspectionTypeCode) counts[kind]++;
     }
   }
-  // planned-but-resultless ticked targets count too, so a card shows its gaps
+  // planned-but-resultless ticked targets count too, so a card shows its gaps;
+  // ghosts (target left the tree) count nowhere, matching the gather
   for (const kind of DATASHEET_KINDS) {
-    counts[kind] += pending.get(KIND_SPECS[kind].type)?.length ?? 0;
+    const keys = pending.get(KIND_SPECS[kind].type) ?? [];
+    counts[kind] += keys.filter(
+      (key) => labelForPending(key, byDescriptionId, byPartCodeId) !== undefined,
+    ).length;
   }
   return counts;
 };
@@ -535,7 +541,9 @@ export const gatherDatasheet = async (
 
     if (entry.pendingKey) {
       const label = labelForPending(entry.pendingKey, byDescriptionId, byPartCodeId);
-      rows.push(placeholderRow(kind, label ?? EMPTY_LABEL));
+      // a planned target that left the tree renders nothing, as the viewer branch does
+      if (!label) continue;
+      rows.push(placeholderRow(kind, label));
       continue;
     }
 
