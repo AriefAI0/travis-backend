@@ -6,13 +6,17 @@ import { recordingIngest, recordingIngestSegment, session, videoClip } from "../
 export type VideoClipPlaybackRow = {
   clipId: number;
   resultId: number;
-  sessionId: number;
+  // uploaded clips carry no session; the live read paths filter them out
+  sessionId: number | null;
   sessionStartEpoch: number | null;
   sessionEndEpoch: number | null;
   startOffsetMs: number;
   endOffsetMs: number | null;
   // Object key of the clip's card still; null until the still job has run.
   thumbnailKey: string | null;
+  // uploaded clips only: playback type and lifecycle flag
+  contentType: string | null;
+  uploadStatus: "pending" | "ready" | "failed";
 };
 
 export const createVideoClipRecord = async (
@@ -105,9 +109,11 @@ export const findVideoClipPlaybackRowById = async (
       startOffsetMs: videoClip.startOffsetMs,
       endOffsetMs: videoClip.endOffsetMs,
       thumbnailKey: videoClip.thumbnailKey,
+      contentType: videoClip.contentType,
+      uploadStatus: videoClip.uploadStatus,
     })
     .from(videoClip)
-    .innerJoin(
+    .leftJoin(
       session,
       eq(session.sessionId, videoClip.sessionId),
     )
@@ -133,9 +139,11 @@ export const listVideoClipPlaybackRowsByResultIds = async (
       startOffsetMs: videoClip.startOffsetMs,
       endOffsetMs: videoClip.endOffsetMs,
       thumbnailKey: videoClip.thumbnailKey,
+      contentType: videoClip.contentType,
+      uploadStatus: videoClip.uploadStatus,
     })
     .from(videoClip)
-    .innerJoin(
+    .leftJoin(
       session,
       eq(session.sessionId, videoClip.sessionId),
     )
@@ -177,6 +185,37 @@ export const listClipIdsWithThumbnailWork = async (
       )
       .where(and(isNotNull(recordingIngest.clipId), isNull(videoClip.thumbnailKey)))
   ).map((row) => row.clipId!);
+
+// Pending uploads for the resume card: ids, status, and the multipart handle.
+export const listPendingUploadedClipsByResultId = async (
+  resultId: number,
+  database: DbOrTx = db,
+) =>
+  database.query.videoClip.findMany({
+    where: and(
+      eq(videoClip.resultId, resultId),
+      eq(videoClip.sourceKind, "uploaded"),
+      eq(videoClip.uploadStatus, "pending"),
+    ),
+    orderBy: asc(videoClip.clipId),
+  });
+
+// Uploaded clips have no segments: the ready ones without a still come alone.
+export const listUploadedClipIdsWithThumbnailWork = async (
+  database: DbOrTx = db,
+): Promise<number[]> =>
+  (
+    await database
+      .select({ clipId: videoClip.clipId })
+      .from(videoClip)
+      .where(
+        and(
+          eq(videoClip.sourceKind, "uploaded"),
+          eq(videoClip.uploadStatus, "ready"),
+          isNull(videoClip.thumbnailKey),
+        ),
+      )
+  ).map((row) => row.clipId);
 
 export const deleteVideoClipById = async (
   clipId: number,

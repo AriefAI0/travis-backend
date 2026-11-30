@@ -181,6 +181,8 @@ const admitClip = async (input: AdmitClipInput, tx: DbOrTx): Promise<IngestAdmis
 
   // The clip row is what a media view lists, and the deployment token carries no
   // user, so this audits as a system write under the project's org.
+  // live admission always names a session; a null here is a broken caller
+  if (clip.sessionId === null) throw notFound("Session");
   await writeAudit(
     {
       organizationId: project.organizationId,
@@ -199,7 +201,8 @@ const admitClip = async (input: AdmitClipInput, tx: DbOrTx): Promise<IngestAdmis
     projectTitle: project.title,
     displayNumber: session.displayNumber ?? session.sessionId,
     startEpoch: session.startEpoch ?? Math.floor(Date.now() / 1000),
-    resultNumber: result.displayNumber,
+    // session rows always carry their ordinal; null is the uploaded-draft case
+    resultNumber: result.displayNumber ?? 0,
     itemLabel: targetLabel,
     inspectionType: result.inspectionTypeCode,
     clipId: clip.clipId,
@@ -267,6 +270,7 @@ const loadDomain = async (
 
   const clip = await findVideoClipById(ingest.clipId!, database);
   if (!clip) throw notFound("Video clip");
+  if (clip.sessionId === null) throw notFound("Session");
   const result = await findResultById(clip.resultId, database);
   if (!result) throw notFound("Result");
   return {

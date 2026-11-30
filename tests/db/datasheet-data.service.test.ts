@@ -9,7 +9,6 @@ import {
 } from "../helpers/db";
 import * as schema from "../../src/db/schema";
 import {
-  MAX_DATASHEET_RESULTS,
   countDatasheetResults,
   gatherDatasheet,
   parseDatasheetTargets,
@@ -50,6 +49,7 @@ const addResult = async (values: {
   partCodeId?: number | null;
   sessionId?: number | null;
   remarks?: string | null;
+  resultClass?: (typeof schema.result.$inferInsert)["resultClass"];
 }) =>
   testDb.insert(schema.result).values({
     resultId: values.resultId,
@@ -62,6 +62,7 @@ const addResult = async (values: {
     layer: 1,
     masterStartMs: 0,
     remarks: values.remarks ?? null,
+    resultClass: values.resultClass,
   });
 
 const targets = (...keys: string[]) =>
@@ -86,7 +87,7 @@ describe("datasheet data", () => {
     );
 
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "Leg A",
       component_type: "",
       condition: "Visual Damage",
@@ -133,7 +134,7 @@ describe("datasheet data", () => {
     const table = await gatherDatasheet(1, "CP_MEMBER", targets("partCode:300"), testOrgId, testDb);
 
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "P1",
       cp_contact: "-950",
       cp_proximity: "-921",
@@ -157,7 +158,7 @@ describe("datasheet data", () => {
 
     // a point with no reading and no remark makes no row
     expect(table.rows).toHaveLength(2);
-    expect(table.rows[0]).toMatchObject({
+    expect(table.rows[0]!).toMatchObject({
       component_id: "P1",
       wall_mm: "22.5",
       clock_12: "20.1",
@@ -275,10 +276,143 @@ describe("datasheet data", () => {
     expect(table.columns).toContain("dim_a");
   });
 
-  it("refuses a selection above the result cap", async () => {
+  it("renders a Not completed placeholder for a ticked planned target with no result", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("partCode:300"), testOrgId, testDb);
+
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!).toMatchObject({ component_id: "P1", remarks: "Not completed" });
+    expect(counts.GVI).toBe(1);
+  });
+
+  it("drops the placeholder once a result covers the planned target", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+    await addResult({ resultId: 5001, type: "GVI", partCodeId: 300, remarks: "done" });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!.remarks).toBe("done");
+  });
+
+  it("leaves unticked planned targets off the sheet and out of the counts", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(1, "GVI", targets("description:100"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("description:100"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(0);
+    expect(counts.GVI).toBe(0);
+  });
+
+  it("slots the placeholder after the same-rank result, in tree order", async () => {
+    await seedTree();
+    await addResult({ resultId: 5001, type: "GVI", descriptionId: 100 });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+
+    const table = await gatherDatasheet(
+      1,
+      "GVI",
+      targets("description:100", "partCode:300"),
+      testOrgId,
+      testDb,
+    );
+    expect(table.rows.map((row) => row.component_id)).toEqual(["Leg A", "P1"]);
+    expect(table.rows[1]!.remarks).toBe("Not completed");
+  });
+
+  it("renders no placeholder for a pending SCOUR target", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "SCOUR",
+    });
+
+    const table = await gatherDatasheet(1, "SCOUR", targets("partCode:300"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(0);
+    expect(counts.SCOUR).toBe(0);
+  });
+
+  it("keeps anomaly results off the sheet and out of the counts", async () => {
+    await seedTree();
+    await addResult({ resultId: 5001, type: "GVI", partCodeId: 300, resultClass: "anomaly" });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    const counts = await countDatasheetResults(1, targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(0);
+    expect(counts.GVI).toBe(0);
+  });
+
+  it("marks an anomaly-only planned target as Not completed", async () => {
+    await seedTree();
+    await testDb.insert(schema.plannedInspection).values({
+      projectId: 1,
+      partCodeId: 300,
+      inspectionTypeCode: "GVI",
+    });
+    await addResult({ resultId: 5001, type: "GVI", partCodeId: 300, resultClass: "anomaly" });
+    await testDb.insert(schema.resultGvi).values({ resultId: 5001, condition: "ok" });
+
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(1);
+    expect(table.rows[0]!.remarks).toBe("Not completed");
+  });
+
+  it("skips a description placeholder when its part carries the planned type", async () => {
+    await seedTree();
+    // both the description and its part are planned for GVI, nothing done yet
+    await testDb.insert(schema.plannedInspection).values([
+      { projectId: 1, descriptionId: 100, inspectionTypeCode: "GVI" },
+      { projectId: 1, partCodeId: 300, inspectionTypeCode: "GVI" },
+    ]);
+
+    const table = await gatherDatasheet(
+      1,
+      "GVI",
+      targets("description:100", "partCode:300"),
+      testOrgId,
+      testDb,
+    );
+    const counts = await countDatasheetResults(
+      1,
+      targets("description:100", "partCode:300"),
+      testOrgId,
+      testDb,
+    );
+    // only the part row renders: the description's parts carry the rows
+    expect(table.rows.map((row) => row.component_id)).toEqual(["P1"]);
+    expect(table.rows[0]!.remarks).toBe("Not completed");
+    expect(counts.GVI).toBe(1);
+  });
+
+  it("gathers a full sheet past the old 500 cap with batched reads", async () => {
     await seedTree();
     await testDb.insert(schema.result).values(
-      Array.from({ length: MAX_DATASHEET_RESULTS + 1 }, (_, i) => ({
+      Array.from({ length: 503 }, (_, i) => ({
         resultId: 7000 + i,
         displayNumber: i + 1,
         projectId: 1,
@@ -289,10 +423,16 @@ describe("datasheet data", () => {
         masterStartMs: 0,
       })),
     );
+    await testDb.insert(schema.resultGvi).values(
+      Array.from({ length: 503 }, (_, i) => ({
+        resultId: 7000 + i,
+        condition: "ok" as const,
+        depthEl: i,
+      })),
+    );
 
-    await expect(gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb)).rejects.toMatchObject({
-      code: "too_many_results",
-    });
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(503);
   });
 
   it("drops results a target from another org points at", async () => {

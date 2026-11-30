@@ -8,6 +8,7 @@ import { failInterruptedReports } from "./db/services/report.service";
 import { failInterruptedDatasheets } from "./db/services/datasheet.service";
 import { startIngestSweep } from "./features/recording/ingest-sweep";
 import { startThumbnailSweep } from "./features/recording/jobs/thumbnails";
+import { startUploadSweep } from "./features/results/upload-sweep";
 import { recoverExcelExports } from "./db/services/excel-export.service";
 import { recoverClipExports } from "./db/services/clip-export.service";
 import { startExcelExportWorker } from "./features/excel-export/worker";
@@ -22,6 +23,8 @@ startIngestSweep();
 // Closed masters without timeline rows: no job table, so the scan is the
 // whole retry signal. Best effort, never blocks serving.
 startThumbnailSweep();
+// Abandoned uploads: drop stale objects, then the results left with nothing.
+startUploadSweep();
 // A render cut short by a restart leaves its row in `generating`, and the
 // dialog polls that row. One pass at boot is enough.
 await failInterruptedReports().catch((err) => log.error("report sweep failed", { err: String(err) }));

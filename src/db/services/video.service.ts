@@ -64,7 +64,8 @@ export type CreateTimelineThumbnailInput = {
 export type VideoClipPlayback = {
   clipId: number;
   resultId: number;
-  sessionId: number;
+  // null once uploaded clips arrive; live playback rows always fill it
+  sessionId: number | null;
   sessionStartEpoch: number | null;
   sessionEndEpoch: number | null;
   masterDurationMs: number | null;
@@ -77,6 +78,9 @@ export type VideoClipPlayback = {
   eventMarkers: ClipEventMarker[];
   // object key of the clip's card still; null until the still job has run
   thumbnailKey: string | null;
+  // uploaded clips only: playback type and lifecycle flag
+  contentType: string | null;
+  uploadStatus: "pending" | "ready" | "failed";
 };
 
 export type ProjectSessionRecording = {
@@ -195,6 +199,11 @@ const validateVideoClipRange = async (
   database?: DbOrTx,
 ) => {
   validateVideoClipOffsets(data.startOffsetMs, data.endOffsetMs);
+
+  // only the live ingest path creates clips, so a session is mandatory here
+  if (data.sessionId == null) {
+    throw new Error("Session is required for a live clip");
+  }
 
   const sessionRow = await findSessionById(data.sessionId, database);
 

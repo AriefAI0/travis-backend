@@ -7,11 +7,13 @@ import {
   startInspection,
   stopInspection,
 } from "../../db/services/inspection.service";
-import { callerOf, requireCan, requireUser, type AuthVariables } from "../../lib/auth/middleware";
+import { callerOf, requireAdministrator, requireCan, requireUser, type AuthVariables } from "../../lib/auth/middleware";
 import { notFound } from "../../lib/error";
 import { parseBody, parseId } from "../../lib/parse";
 import { ok } from "../../lib/response";
+import { createUploadedResult } from "../../db/services/uploaded-result.service";
 import {
+  createUploadedResultSchema,
   startInspectionSchema,
   stopInspectionSchema,
 } from "../../types/api";
@@ -38,6 +40,18 @@ export const inspectionRoutes = (database?: DbOrTx) => {
     async (c) => {
       const input = await parseBody(c, startInspectionSchema);
       return ok(c, await startInspection(input, callerOf(c), database), 201);
+    },
+  );
+
+  // Admins upload a finished result without a recording session: the row and
+  // its pending clips land now, the bytes go straight to storage afterwards.
+  routes.post(
+    "/api/v1/inspections/upload",
+    requireUser(database),
+    async (c) => {
+      requireAdministrator(c);
+      const input = await parseBody(c, createUploadedResultSchema);
+      return ok(c, await createUploadedResult(input, callerOf(c), database), 201);
     },
   );
 

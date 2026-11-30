@@ -39,9 +39,29 @@ export const maxResultDisplayNumberBySessionId = async (
   return rows[0]?.displayNumber ?? null;
 };
 
+// project-wide ordinal for a sessionless result; the caller locks the project
+// row first so two concurrent creates cannot pick the same number
+export const maxResultDisplayNumberByProjectId = async (
+  projectId: number,
+  database: DbOrTx = db,
+) => {
+  const rows = await database
+    .select({ displayNumber: result.displayNumber })
+    .from(result)
+    .where(and(eq(result.projectId, projectId), isNotNull(result.displayNumber)))
+    .orderBy(desc(result.displayNumber))
+    .limit(1);
+
+  return rows[0]?.displayNumber ?? null;
+};
+
+// read surfaces see submitted results only: a draft stays invisible until
+// submit flips the flag. Cleanup reads walk their own unfiltered queries.
+const notDraft = () => eq(result.isDraft, false);
+
 export const listResultRecords = async (database: DbOrTx = db) =>
   database.query.result.findMany({
-    where: isNull(result.archivedAt),
+    where: and(isNull(result.archivedAt), notDraft()),
     orderBy: asc(result.resultId),
   });
 
@@ -55,7 +75,7 @@ export const listResultRecordsByProjectId = async (
   database: DbOrTx = db,
 ) =>
   database.query.result.findMany({
-    where: and(eq(result.projectId, projectId), isNull(result.archivedAt)),
+    where: and(eq(result.projectId, projectId), isNull(result.archivedAt), notDraft()),
     orderBy: [desc(result.createdAt), desc(result.resultId)],
   });
 
@@ -96,7 +116,11 @@ export const listResultRecordsByDescriptionId = async (
   database: DbOrTx = db,
 ) =>
   database.query.result.findMany({
-    where: and(eq(result.descriptionId, descriptionId), isNull(result.archivedAt)),
+    where: and(
+      eq(result.descriptionId, descriptionId),
+      isNull(result.archivedAt),
+      notDraft(),
+    ),
     orderBy: asc(result.resultId),
   });
 
@@ -106,7 +130,11 @@ export const listResultRecordsByPartCodeId = async (
   database: DbOrTx = db,
 ) =>
   database.query.result.findMany({
-    where: and(eq(result.partCodeId, partCodeId), isNull(result.archivedAt)),
+    where: and(
+      eq(result.partCodeId, partCodeId),
+      isNull(result.archivedAt),
+      notDraft(),
+    ),
     orderBy: asc(result.resultId),
   });
 
@@ -133,7 +161,7 @@ export const listResultRecordsByTargetIds = async (
   if (!targetMatch) return [];
 
   return database.query.result.findMany({
-    where: and(targetMatch, isNull(result.archivedAt)),
+    where: and(targetMatch, isNull(result.archivedAt), notDraft()),
     orderBy: asc(result.resultId),
   });
 };

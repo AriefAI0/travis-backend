@@ -3,6 +3,7 @@ import {
   imageExtension,
   raEvidenceStem,
   resultEvidenceStem,
+  uploadedEvidenceStem,
 } from "../../lib/minio_storage/paths";
 import { AppError } from "../../lib/error";
 import type { Caller } from "../../lib/caller";
@@ -65,7 +66,7 @@ const resolveImageStem = async (
     descriptionId: number | null;
     partCodeId: number | null;
     resultId: number;
-    displayNumber: number;
+    displayNumber: number | null;
     inspectionTypeCode: string;
     isRa: boolean;
     createdAt: Date;
@@ -80,18 +81,26 @@ const resolveImageStem = async (
     throw new AppError(404, "not_found", `project ${resultRow.projectId} not found`);
   }
 
-  // An RA mark has no session and no clip, so its evidence sits under the
-  // project folder alone — the 409 below stays for any other sessionless row.
+  // An uploaded result is sessionless by design: its evidence sits under the
+  // upload folder, keyed by the result alone. RA keeps its marked folder.
   if (resultRow.sessionId === null) {
+    const itemLabel = await resolveTargetLabel(resultRow, database);
+
     if (!resultRow.isRa) {
-      throw new AppError(409, "wrong_state", `result ${resultRow.resultId} has no session`);
+      return uploadedEvidenceStem({
+        projectNumber: project.displayNumber,
+        projectTitle: project.title,
+        uploadedAt: resultRow.createdAt,
+        resultId: resultRow.resultId,
+        itemLabel,
+      });
     }
 
     return raEvidenceStem({
       projectNumber: project.displayNumber,
       projectTitle: project.title,
       markedAt: resultRow.createdAt,
-      itemLabel: await resolveTargetLabel(resultRow, database),
+      itemLabel,
     });
   }
 
@@ -111,11 +120,12 @@ const resolveImageStem = async (
     displayNumber: session.displayNumber ?? session.sessionId,
     // the session carries the master anchors; fall back to its creation
     startEpoch: session.startEpoch ?? Math.floor(session.createdAt.getTime() / 1000),
-    resultNumber: resultRow.displayNumber,
+    // session rows always carry their ordinal; null is the uploaded-draft case
+    resultNumber: resultRow.displayNumber ?? 0,
     itemLabel: targetLabel,
     clip: clip
       ? {
-          resultNumber: resultRow.displayNumber,
+          resultNumber: resultRow.displayNumber ?? 0,
           itemLabel: targetLabel,
           inspectionType: resultRow.inspectionTypeCode,
         }
@@ -148,7 +158,8 @@ export const createImageUploadTicket = async (
         resultId: resultRow.resultId,
         storageStem: stem,
         contentType: input.contentType,
-        status: options.status ?? "ready",
+        // an uploaded result has no session, so its evidence waits for finalize
+        status: options.status ?? (resultRow.sessionId === null ? "pending" : "ready"),
         remarks: input.remarks?.trim() || null,
       },
       tx,

@@ -9,6 +9,7 @@ import {
 import { listSessionsByIds } from "./session.service";
 import { listVideoClipPlaybackByResultIds } from "./video.service";
 import { listResultImageSummariesByResultIds, mintTimelineThumbnailUrl } from "./result-media.service";
+import { listPendingImageResultIds } from "../repositories/result-image.repository";
 import { listPlayableClipIds, playbackUrl } from "./recording-playback.service";
 
 export type TargetResultsQuery = {
@@ -34,11 +35,13 @@ const loadEvidenceLookups = async (results: ResultRow[], database?: DbOrTx) => {
   const sessionIds = [...new Set(withSession(results).map((row) => row.sessionId))];
   const resultIds = results.map((row) => row.resultId);
 
-  const [sessionRecords, imagesByResultId, clipsByResultId] = await Promise.all([
-    listSessionsByIds(sessionIds, database),
-    listResultImageSummariesByResultIds(resultIds, database),
-    listVideoClipPlaybackByResultIds(resultIds, database),
-  ]);
+  const [sessionRecords, imagesByResultId, clipsByResultId, pendingImageResultIds] =
+    await Promise.all([
+      listSessionsByIds(sessionIds, database),
+      listResultImageSummariesByResultIds(resultIds, database),
+      listVideoClipPlaybackByResultIds(resultIds, database),
+      listPendingImageResultIds(resultIds, database),
+    ]);
 
   const playableClipIds = await listPlayableClipIds(
     [...clipsByResultId.values()].flat().map((clip) => clip.clipId),
@@ -50,36 +53,51 @@ const loadEvidenceLookups = async (results: ResultRow[], database?: DbOrTx) => {
     imagesByResultId,
     clipsByResultId,
     playableClipIds,
+    pendingImageResultIdSet: new Set(pendingImageResultIds),
   };
 };
 
 type EvidenceLookups = Awaited<ReturnType<typeof loadEvidenceLookups>>;
 
-// flow: rows + lookups > group by session > sidebar sessions
+// flow: rows + lookups > group by session (null bucket = admin upload) > sidebar
 const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => {
   const { sessionById, imagesByResultId, clipsByResultId, playableClipIds } = lookups;
+  const { pendingImageResultIdSet } = lookups;
 
-  const resultsBySessionId = new Map<number, ResultRow[]>();
-  for (const row of withSession(results)) {
+  const resultsBySessionId = new Map<number | null, ResultRow[]>();
+  for (const row of results) {
     const bucket = resultsBySessionId.get(row.sessionId) ?? [];
     bucket.push(row);
     resultsBySessionId.set(row.sessionId, bucket);
   }
 
-  return Promise.all(
-    [...resultsBySessionId.keys()]
-      .sort((a, b) => a - b)
-      .map(async (sessionId) => {
-        const sessionRecord = sessionById.get(sessionId);
-        const rows = resultsBySessionId.get(sessionId) ?? [];
+  // live sessions in id order, the uploaded bucket last
+  const sessionKeys = [...resultsBySessionId.keys()].sort((a, b) =>
+    a === b ? 0 : a === null ? 1 : b === null ? -1 : a - b,
+  );
 
-        return {
-          sessionId,
-          sessionName: sessionRecord?.name ?? null,
-          sessionDisplayNumber: sessionRecord?.displayNumber ?? null,
-          results: await Promise.all(
+  return Promise.all(
+    sessionKeys.map(async (sessionId) => {
+      const sessionRecord = sessionId === null ? undefined : sessionById.get(sessionId);
+      const rows = resultsBySessionId.get(sessionId) ?? [];
+
+      return {
+        sessionId,
+        sessionName: sessionRecord?.name ?? null,
+        sessionDisplayNumber: sessionRecord?.displayNumber ?? null,
+        // the drawer labels sessionless rows as uploads, not recordings
+        source: sessionId === null ? ("uploaded" as const) : ("live" as const),
+        results: await Promise.all(
             rows.map(async (row) => {
               const entryImages = imagesByResultId.get(row.resultId) ?? [];
+              const entryClips = clipsByResultId.get(row.resultId) ?? [];
+              const uploadStatus = entryClips.some((clip) => clip.uploadStatus === "pending")
+                ? ("pending" as const)
+                : pendingImageResultIdSet.has(row.resultId)
+                  ? ("pending" as const)
+                  : entryClips.some((clip) => clip.uploadStatus === "failed")
+                    ? ("failed" as const)
+                    : ("ready" as const);
               return {
                 resultId: row.resultId,
                 inspectionTypeCode: row.inspectionTypeCode,
@@ -91,10 +109,11 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
                 remarks: row.remarks,
                 createdAt: toIsoString(row.createdAt),
                 updatedAt: toIsoString(row.updatedAt),
+                uploadStatus,
                 images: entryImages,
                 posterUrl: entryImages[0]?.url ?? null,
                 clips: await Promise.all(
-                  (clipsByResultId.get(row.resultId) ?? []).map(async (clipPlayback) => ({
+                  entryClips.map(async (clipPlayback) => ({
                     clipId: clipPlayback.clipId,
                     resultId: clipPlayback.resultId,
                     startOffsetMs: clipPlayback.startOffsetMs,
@@ -103,6 +122,8 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
                     startEpochMs: clipPlayback.startEpochMs,
                     endEpochMs: clipPlayback.endEpochMs,
                     eventMarkers: clipPlayback.eventMarkers,
+                    contentType: clipPlayback.contentType,
+                    uploadStatus: clipPlayback.uploadStatus,
                     videoUrl: playableClipIds.has(clipPlayback.clipId)
                       ? playbackUrl({ kind: "clip", id: clipPlayback.clipId })
                       : null,
@@ -112,8 +133,8 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
               };
             }),
           ),
-        };
-      }),
+      };
+    }),
   );
 };
 
