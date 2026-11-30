@@ -1,7 +1,7 @@
 import type { DbOrTx } from "../client";
 import { AppError } from "../../lib/error";
 import { imageEvidenceLeaves } from "../../lib/minio_storage/paths";
-import type { ReportScope } from "../../types/api";
+import type { ReportScope, CpDetail, CviDetail, FmdDetail, GviDetail, ScourDetail } from "../../types/api";
 import { getProjectById } from "./project.service";
 import { listResultImageSummariesByResultIds } from "./result-media.service";
 import {
@@ -159,6 +159,100 @@ export type ResultRowInput = Pick<
   "resultId" | "inspectionTypeCode" | "remarks" | "createdAt"
 >;
 
+// per-result meta shared by every row shaper
+export type RowMeta = { remarks: string; recorded: string };
+
+// pure GVI detail -> report row, shared with the batched datasheet gather
+export const gviRowFromDetail = (
+  detail: Pick<GviDetail, "depthEl" | "condition" | "cpFindings">,
+  { remarks, recorded }: RowMeta,
+): ReportRow => ({
+  depth_el: text(detail.depthEl),
+  gvi_cp: detail.cpFindings
+    .map((finding) => text(finding.value))
+    .filter(Boolean)
+    .join(", "),
+  condition: label(CONDITION_LABEL, detail.condition),
+  remarks,
+  recorded,
+});
+
+// pure CP detail -> report row
+export const cpRowFromDetail = (
+  detail: CpDetail,
+  { remarks, recorded }: RowMeta,
+): ReportRow => ({
+  anode_type: text(detail.anodeType),
+  voltage_mv: text(detail.voltageMv),
+  depletion: text(detail.depletion),
+  anode_width: text(detail.anodeWidth),
+  anode_height: text(detail.anodeHeight),
+  anode_length: text(detail.anodeLength),
+  widest_pit: text(detail.widestPit),
+  deepest_pit: text(detail.deepestPit),
+  remarks,
+  recorded,
+});
+
+// pure FMD detail -> report row
+export const fmdRowFromDetail = (
+  detail: FmdDetail,
+  { remarks, recorded }: RowMeta,
+): ReportRow => ({
+  depth_el: text(detail.depthEl),
+  initial_attempt: label(ATTEMPT_LABEL, detail.initialAttempt),
+  additional_attempt_1: label(ATTEMPT_LABEL, detail.additionalAttempt1),
+  additional_attempt_2: label(ATTEMPT_LABEL, detail.additionalAttempt2),
+  additional_attempt_3: label(ATTEMPT_LABEL, detail.additionalAttempt3),
+  remarks,
+  recorded,
+});
+
+// pure SCOUR detail -> report row
+export const scourRowFromDetail = (
+  detail: ScourDetail,
+  { remarks, recorded }: RowMeta,
+): ReportRow => ({
+  location_leg1: text(detail.locationLeg1),
+  dim_a: text(detail.dimA),
+  dim_b: text(detail.dimB),
+  dim_c: text(detail.dimC),
+  exp_leg1: label(YES_NO_LABEL, detail.expLeg1),
+  height_exp_leg1: text(detail.heightExpLeg1),
+  location_leg2: text(detail.locationLeg2),
+  exp_leg2: label(YES_NO_LABEL, detail.expLeg2),
+  height_exp_leg2: text(detail.heightExpLeg2),
+  remarks,
+  recorded,
+});
+
+// pure CVI detail -> report rows; member_type on positions, CP as findings
+export const cviRowsFromDetail = (detail: CviDetail): ReportRow[] => {
+  const head = { datum_reference: text(detail.datumReference) };
+  const positionRows = detail.members.flatMap((member) =>
+    member.positions.map((position) => ({
+      ...head,
+      member_type: member.memberType.toUpperCase(),
+      cp_potential_mv: "",
+      clock_position: position.clockPosition,
+      ut_mm: text(position.utMm),
+      findings: text(position.findings),
+    })),
+  );
+  const cpRows = detail.cpFindings.map((finding) => ({
+    ...head,
+    member_type: "",
+    cp_potential_mv: text(finding.value),
+    clock_position: "",
+    ut_mm: "",
+    findings: text(finding.remark),
+  }));
+  // a result with neither positions nor CP findings still gets its header row
+  return positionRows.length + cpRows.length
+    ? [...positionRows, ...cpRows]
+    : [{ ...head, member_type: "", cp_potential_mv: "", clock_position: "", ut_mm: "", findings: "" }];
+};
+
 // Rows for one result, shaped for its type's table. CVI/DVI and MGI repeat the
 // parent fields down each child row: a table row cannot hold its own loop.
 // ponytail: one readback per result, so 2-5 queries each. Batch by type when a
@@ -167,105 +261,29 @@ export const rowsForResult = async (
   row: ResultRowInput,
   database?: DbOrTx,
 ): Promise<ReportRow[]> => {
-  const remarks = row.remarks ?? "";
-  const recorded = row.createdAt;
+  const meta = { remarks: row.remarks ?? "", recorded: row.createdAt };
+  const { remarks, recorded } = meta;
 
   switch (row.inspectionTypeCode) {
     case "GVI": {
       const detail = await getGviDetailByResultId(row.resultId, database);
-      if (!detail) return [];
-      return [
-        {
-          depth_el: text(detail.depthEl),
-          gvi_cp: detail.cpFindings
-            .map((finding) => text(finding.value))
-            .filter(Boolean)
-            .join(", "),
-          condition: label(CONDITION_LABEL, detail.condition),
-          remarks,
-          recorded,
-        },
-      ];
+      return detail ? [gviRowFromDetail(detail, meta)] : [];
     }
     case "CP": {
       const detail = await getCpDetailByResultId(row.resultId, database);
-      if (!detail) return [];
-      return [
-        {
-          anode_type: text(detail.anodeType),
-          voltage_mv: text(detail.voltageMv),
-          depletion: text(detail.depletion),
-          anode_width: text(detail.anodeWidth),
-          anode_height: text(detail.anodeHeight),
-          anode_length: text(detail.anodeLength),
-          widest_pit: text(detail.widestPit),
-          deepest_pit: text(detail.deepestPit),
-          remarks,
-          recorded,
-        },
-      ];
+      return detail ? [cpRowFromDetail(detail, meta)] : [];
     }
     case "FMD": {
       const detail = await getFmdDetailByResultId(row.resultId, database);
-      if (!detail) return [];
-      return [
-        {
-          depth_el: text(detail.depthEl),
-          initial_attempt: label(ATTEMPT_LABEL, detail.initialAttempt),
-          additional_attempt_1: label(ATTEMPT_LABEL, detail.additionalAttempt1),
-          additional_attempt_2: label(ATTEMPT_LABEL, detail.additionalAttempt2),
-          additional_attempt_3: label(ATTEMPT_LABEL, detail.additionalAttempt3),
-          remarks,
-          recorded,
-        },
-      ];
+      return detail ? [fmdRowFromDetail(detail, meta)] : [];
     }
     case "SCOUR": {
       const detail = await getScourDetailByResultId(row.resultId, database);
-      if (!detail) return [];
-      return [
-        {
-          location_leg1: text(detail.locationLeg1),
-          dim_a: text(detail.dimA),
-          dim_b: text(detail.dimB),
-          dim_c: text(detail.dimC),
-          exp_leg1: label(YES_NO_LABEL, detail.expLeg1),
-          height_exp_leg1: text(detail.heightExpLeg1),
-          location_leg2: text(detail.locationLeg2),
-          exp_leg2: label(YES_NO_LABEL, detail.expLeg2),
-          height_exp_leg2: text(detail.heightExpLeg2),
-          remarks,
-          recorded,
-        },
-      ];
+      return detail ? [scourRowFromDetail(detail, meta)] : [];
     }
     case "CVI": {
       const detail = await getCviDetailByResultId(row.resultId, database);
-      if (!detail) return [];
-      const head = { datum_reference: text(detail.datumReference) };
-      // schema-update model: member_type lives per position, CP readings are findings
-      const positionRows = detail.members.flatMap((member) =>
-        member.positions.map((position) => ({
-          ...head,
-          member_type: member.memberType.toUpperCase(),
-          cp_potential_mv: "",
-          clock_position: position.clockPosition,
-          ut_mm: text(position.utMm),
-          findings: text(position.findings),
-        })),
-      );
-      const cpRows = detail.cpFindings.map((finding) => ({
-        ...head,
-        member_type: "",
-        cp_potential_mv: text(finding.value),
-        clock_position: "",
-        ut_mm: "",
-        findings: text(finding.remark),
-      }));
-      // a result with neither positions nor CP findings still gets its header row
-      return positionRows.length + cpRows.length
-        ? [...positionRows, ...cpRows]
-        : [{ ...head, member_type: "", cp_potential_mv: "", clock_position: "", ut_mm: "", findings: "" }];
+      return detail ? cviRowsFromDetail(detail) : [];
     }
     case "DVI": {
       const detail = await getDviDetailByResultId(row.resultId, database);

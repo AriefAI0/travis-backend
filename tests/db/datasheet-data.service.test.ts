@@ -9,7 +9,6 @@ import {
 } from "../helpers/db";
 import * as schema from "../../src/db/schema";
 import {
-  MAX_DATASHEET_RESULTS,
   countDatasheetResults,
   gatherDatasheet,
   parseDatasheetTargets,
@@ -275,10 +274,10 @@ describe("datasheet data", () => {
     expect(table.columns).toContain("dim_a");
   });
 
-  it("refuses a selection above the result cap", async () => {
+  it("gathers a full sheet past the old 500 cap with batched reads", async () => {
     await seedTree();
     await testDb.insert(schema.result).values(
-      Array.from({ length: MAX_DATASHEET_RESULTS + 1 }, (_, i) => ({
+      Array.from({ length: 503 }, (_, i) => ({
         resultId: 7000 + i,
         displayNumber: i + 1,
         projectId: 1,
@@ -289,10 +288,16 @@ describe("datasheet data", () => {
         masterStartMs: 0,
       })),
     );
+    await testDb.insert(schema.resultGvi).values(
+      Array.from({ length: 503 }, (_, i) => ({
+        resultId: 7000 + i,
+        condition: "ok" as const,
+        depthEl: i,
+      })),
+    );
 
-    await expect(gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb)).rejects.toMatchObject({
-      code: "too_many_results",
-    });
+    const table = await gatherDatasheet(1, "GVI", targets("partCode:300"), testOrgId, testDb);
+    expect(table.rows).toHaveLength(503);
   });
 
   it("drops results a target from another org points at", async () => {

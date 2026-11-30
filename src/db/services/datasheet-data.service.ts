@@ -16,19 +16,26 @@ import { listSessionsByIds } from "./session.service";
 import { listProjectTaskStructureTree } from "./task-structure.service";
 import {
   collectTargets,
+  cpRowFromDetail,
+  fmdRowFromDetail,
+  gviRowFromDetail,
   rowsForResult,
-  type ResultRowInput,
+  scourRowFromDetail,
+  type ReportRow,
+  type RowMeta,
   type TargetLabel,
 } from "./report-data.service";
-import { getCviDetailByResultId, getGviDetailByResultId } from "./result.service";
+import {
+  listCpDetailsByResultIds,
+  listCviDetailsByResultIds,
+  listFmdDetailsByResultIds,
+  listGviDetailsByResultIds,
+  listScourDetailsByResultIds,
+} from "./result.service";
 import type { CviDetail, GviDetail } from "../../types/api";
 
 export const DATASHEET_KINDS = datasheetKinds;
 export type { DatasheetKind };
-
-// One generate holds this many results. Detail reads run per result, so the cap
-// keeps one job bounded. ponytail: raise it when detail reads batch by type.
-export const MAX_DATASHEET_RESULTS = 500;
 
 type KindSpec = {
   // the result type the card reads; CP-MEMBER is the CVI datasheet
@@ -343,7 +350,7 @@ export const countDatasheetResults = async (
 };
 
 // The full sheet for one kind: header, ordered rows, column names.
-// `maxRows` stops the detail reads once a preview has enough.
+// Detail maps are loaded batched: 2-4 queries total regardless of row count.
 export const gatherDatasheet = async (
   projectId: number,
   kind: DatasheetKind,
@@ -361,17 +368,43 @@ export const gatherDatasheet = async (
 
   const spec = KIND_SPECS[kind];
   const picked = sorted.filter((record) => record.inspectionTypeCode === spec.type);
+  const pickedIds = picked.map((record) => record.resultId);
 
-  // the cap guards a full gather; a preview reads ten rows and stops there
-  if (maxRows === Number.POSITIVE_INFINITY && picked.length > MAX_DATASHEET_RESULTS) {
-    throw new AppError(
-      413,
-      "too_many_results",
-      `${picked.length} results selected; one datasheet holds at most ${MAX_DATASHEET_RESULTS}`,
-    );
-  }
+  // one batched detail map for the sheet's inspection type
+  const [gviDetails, cviDetails, cpDetails, fmdDetails, scourDetails] = await Promise.all([
+    kind === "GVI" || kind === "CP_MEMBER" ? listGviDetailsByResultIds(pickedIds, database) : null,
+    kind === "UT" ? listCviDetailsByResultIds(pickedIds, database) : null,
+    kind === "CP_ANODE" ? listCpDetailsByResultIds(pickedIds, database) : null,
+    kind === "FMD" ? listFmdDetailsByResultIds(pickedIds, database) : null,
+    kind === "SCOUR" ? listScourDetailsByResultIds(pickedIds, database) : null,
+  ]);
 
   const rows: Record<string, string>[] = [];
+
+  // per-kind shaper over the batched maps; null falls through to rowsForResult
+  const shaped = (record: (typeof picked)[number], meta: RowMeta): ReportRow[] | null => {
+    switch (kind) {
+      case "GVI": {
+        const detail = gviDetails?.get(record.resultId);
+        return detail ? [gviRowFromDetail(detail, meta)] : null;
+      }
+      case "CP_ANODE": {
+        const detail = cpDetails?.get(record.resultId);
+        return detail ? [cpRowFromDetail(detail, meta)] : null;
+      }
+      case "FMD": {
+        const detail = fmdDetails?.get(record.resultId);
+        return detail ? [fmdRowFromDetail(detail, meta)] : null;
+      }
+      case "SCOUR": {
+        const detail = scourDetails?.get(record.resultId);
+        return detail ? [scourRowFromDetail(detail, meta)] : null;
+      }
+      default:
+        return null;
+    }
+  };
+
   for (const record of picked) {
     if (rows.length >= maxRows) break;
     const label =
@@ -381,27 +414,38 @@ export const gatherDatasheet = async (
           ? byPartCodeId.get(record.partCodeId)
           : undefined;
     const bound = label ?? EMPTY_LABEL;
+    const meta = {
+      remarks: record.remarks ?? "",
+      recorded: record.createdAt.toISOString(),
+    };
 
     // the two detail sheets read their own record shape
     if (kind === "CP_MEMBER") {
-      const detail = await getGviDetailByResultId(record.resultId, database);
+      const detail = gviDetails?.get(record.resultId);
       if (detail) rows.push(cpMemberRow(detail, bound));
       continue;
     }
     if (kind === "UT") {
-      const detail = await getCviDetailByResultId(record.resultId, database);
+      const detail = cviDetails?.get(record.resultId);
       if (detail) rows.push(...utRows(detail, bound));
       continue;
     }
 
-    const input: ResultRowInput = {
-      resultId: record.resultId,
-      inspectionTypeCode: record.inspectionTypeCode,
-      remarks: record.remarks,
-      createdAt: record.createdAt.toISOString(),
-    };
+    // GVI/CP/FMD/SCOUR come off the batched maps via the shared shapers;
+    // DVI has no template and never reaches generate, keep its per-record path.
+    const detailRows =
+      shaped(record, meta) ??
+      (await rowsForResult(
+        {
+          resultId: record.resultId,
+          inspectionTypeCode: record.inspectionTypeCode,
+          remarks: record.remarks,
+          createdAt: record.createdAt.toISOString(),
+        },
+        database,
+      ));
 
-    for (const row of await rowsForResult(input, database)) {
+    for (const row of detailRows) {
       rows.push(shapeRow(kind, row, bound));
     }
   }
