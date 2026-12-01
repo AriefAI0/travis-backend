@@ -6,54 +6,63 @@ import {
   getProjectById,
   listDashboard,
   updateProject,
+  type ProjectMediaCleanup,
 } from "../../db/services/project.service";
-import { gatherReportData, gatherReportSignature } from "../../db/services/report.service";
+import {
+  callerOf,
+  requireCan,
+  requireUser,
+  type AuthVariables,
+} from "../../lib/auth/middleware";
 import { notFound } from "../../lib/error";
 import { parseBody, parseId } from "../../lib/parse";
 import { ok } from "../../lib/response";
 import { projectInputSchema } from "../../types/api";
 
-// thin transport: parse > service > ok(); database injectable for tests
-export const projectRoutes = (database?: DbOrTx) => {
-  const routes = new Hono();
+// thin transport: parse > service > ok(); database and the media sweep are
+// injectable for tests
+// flow: requireUser > requireCan > service > ok
+//
+// The guard is scoped to this feature's prefix, never "*": Hono merges a
+// sub-app's wildcard middleware at the mount prefix, so `use("*")` would run
+// requireUser on every route of every feature mounted after this one.
+const PREFIX = "/api/v1/projects";
 
-  routes.get("/api/v1/projects", async (c) => ok(c, await listDashboard(database)));
+export const projectRoutes = (database?: DbOrTx, cleanup?: ProjectMediaCleanup) => {
+  const routes = new Hono<{ Variables: AuthVariables }>();
+  routes.use(PREFIX, requireUser(database));
+  routes.use(`${PREFIX}/*`, requireUser(database));
 
-  routes.post("/api/v1/projects", async (c) => {
+  routes.get(PREFIX, requireCan("read", "Project"), async (c) =>
+    ok(c, await listDashboard(callerOf(c), database)),
+  );
+
+  routes.post(PREFIX, requireCan("create", "Project"), async (c) => {
     const input = await parseBody(c, projectInputSchema);
-    return ok(c, await createProject(input, database), 201);
+    return ok(c, await createProject(input, callerOf(c), database), 201);
   });
 
-  routes.get("/api/v1/projects/:id", async (c) => {
-    const project = await getProjectById(parseId(c, "id"), database);
+  routes.get(`${PREFIX}/:id`, requireCan("read", "Project"), async (c) => {
+    const project = await getProjectById(parseId(c, "id"), callerOf(c), database);
     if (!project) throw notFound("Project");
     return ok(c, project);
   });
 
-  routes.patch("/api/v1/projects/:id", async (c) => {
+  routes.patch(`${PREFIX}/:id`, requireCan("modify", "Project"), async (c) => {
     const input = await parseBody(c, projectInputSchema);
-    const project = await updateProject(parseId(c, "id"), input, database);
+    const project = await updateProject(parseId(c, "id"), input, callerOf(c), database);
     if (!project) throw notFound("Project");
     return ok(c, project);
   });
 
-  routes.delete("/api/v1/projects/:id", async (c) => {
-    const project = await deleteProject(parseId(c, "id"), database);
+  routes.delete(`${PREFIX}/:id`, requireCan("remove", "Project"), async (c) => {
+    const project = await deleteProject(parseId(c, "id"), callerOf(c), database, cleanup);
     if (!project) throw notFound("Project");
     return ok(c, project);
   });
 
-  // staleness fingerprint for re-compose-on-dirty (app parity: empty for no rows)
-  routes.get("/api/v1/projects/:id/report-signature", async (c) => {
-    const id = parseId(c, "id");
-    return ok(c, await gatherReportSignature(id, database));
-  });
-
-  // aggregated gather model: one call replacing the app's 10+ service walks
-  routes.get("/api/v1/projects/:id/report-data", async (c) => {
-    const id = parseId(c, "id");
-    return ok(c, await gatherReportData(id, database));
-  });
+  // Report gathers were removed with the item model. Reports are server-owned
+  // and land as a placeholder under features/reports.
 
   return routes;
 };

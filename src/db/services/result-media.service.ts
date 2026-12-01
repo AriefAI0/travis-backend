@@ -1,5 +1,6 @@
 import type { ItemResultSidebarImage } from "../../types/api";
-import { clipLeaves, snipImages } from "../../lib/minio_storage/paths";
+import { env } from "../../config/env";
+import { imageEvidenceLeaves } from "../../lib/minio_storage/paths";
 import { mintGetUrl } from "../../lib/minio_storage/mint";
 import type { DbOrTx } from "../client";
 import {
@@ -17,36 +18,15 @@ export const mintImageGetUrl = (row: {
   contentType: string;
   hasAnnotated: boolean;
 }) => {
-  const leaves = snipImages(row.storageStem, row.imageId, row.contentType);
+  const leaves = imageEvidenceLeaves(row.storageStem, row.imageId, row.contentType);
   const leaf = row.hasAnnotated ? leaves.annotated : leaves.raw;
   return mintGetUrl(leaf.bucket, leaf.key);
 };
 
-// video gate: only a finalized clip has objects behind its stem. Images mint
-// ungated — result_image has no status column and no processing step.
-export const mintClipVideoUrl = (clip: {
-  recordingStatus: string;
-  storageStem: string | null;
-}) => {
-  if (clip.recordingStatus !== "finalized" || !clip.storageStem) return null;
-  const { bucket, key } = clipLeaves(clip.storageStem).mkv;
-  return mintGetUrl(bucket, key);
-};
-
-// card still for a master or a clip — ffmpeg_finalize writes it beside the mkv.
-// Same gate as the video: the poster is produced by the same finalize run, so
-// an unfinalized stem has neither. Named thumbnailUrl, not posterUrl:
-// posterUrl on a result entry means its first snip image, a different thing.
-export const mintRecordingThumbnailUrl = (recording: {
-  recordingStatus: string;
-  storageStem: string | null;
-}) => {
-  if (recording.recordingStatus !== "finalized" || !recording.storageStem) {
-    return null;
-  }
-  const { bucket, key } = clipLeaves(recording.storageStem).poster;
-  return mintGetUrl(bucket, key);
-};
+// Card still for a master list row: the thumbnail job stores the object key
+// itself, so the read mints straight from it. Null until the job has run.
+export const mintTimelineThumbnailUrl = async (thumbnailKey: string | null) =>
+  thumbnailKey ? mintGetUrl(env.BUCKET_MEDIA, thumbnailKey) : null;
 
 const toSummary = async (
   imageRecord: Awaited<ReturnType<typeof listResultImageRecordsByResultId>>[number],

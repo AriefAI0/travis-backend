@@ -2,12 +2,13 @@ import { eq, inArray } from "drizzle-orm";
 import { db, type DbOrTx } from "../client";
 import { resultGvi } from "../schema";
 
+
 export type CreateResultGviInput = {
   resultId: number;
-  gviCP?: number | null;
-  gviUT?: number | null;
+  depthEl?: number | null;
   condition: "ok" | "not_ok";
 };
+
 
 export const createResultGvi = async (
   data: CreateResultGviInput,
