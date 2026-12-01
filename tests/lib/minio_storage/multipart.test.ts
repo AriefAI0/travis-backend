@@ -1,28 +1,36 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
-// pin the minio v8 runtime shape: listParts resolves the parts array itself
-const v8Parts = [
-  { part: 1, lastModified: new Date("2026-11-30T10:00:00Z"), etag: '"etag-a"', size: 16 * 1024 * 1024 },
-  { part: 2, lastModified: new Date("2026-11-30T10:01:00Z"), etag: '"etag-b"', size: 1024 },
-];
-
-mock.module("../../../src/lib/minio_storage/clients", () => ({
-  minio: {
-    listParts: async () => v8Parts,
-  },
-}));
-
-const {
+import { minio } from "../../../src/lib/minio_storage/clients";
+import {
   completeMultipart,
   listMultipartParts,
   MAX_PART_SIZE,
   MAX_PARTS,
   MIN_PART_SIZE,
   partSizeFor,
-} = await import("../../../src/lib/minio_storage/multipart");
+} from "../../../src/lib/minio_storage/multipart";
 
 const MEBI = 1024 * 1024;
 const GIB = 1024 * MEBI;
+
+// pin the minio v8 runtime shape: listParts resolves the parts array itself.
+// Shadow the method on the shared client for this file only - mock.module
+// would stay active for the whole run and poison later test files.
+const v8Parts = [
+  { part: 1, lastModified: new Date("2026-11-30T10:00:00Z"), etag: '"etag-a"', size: 16 * 1024 * 1024 },
+  { part: 2, lastModified: new Date("2026-11-30T10:01:00Z"), etag: '"etag-b"', size: 1024 },
+];
+
+beforeAll(() => {
+  Object.defineProperty(minio, "listParts", {
+    value: async () => v8Parts,
+    configurable: true,
+  });
+});
+
+afterAll(() => {
+  delete (minio as unknown as { listParts?: unknown }).listParts;
+});
 
 describe("part size", () => {
   test("small files take the 16 MiB floor", () => {
