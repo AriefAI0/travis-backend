@@ -1,12 +1,25 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 
-import {
+// pin the minio v8 runtime shape: listParts resolves the parts array itself
+const v8Parts = [
+  { part: 1, lastModified: new Date("2026-11-30T10:00:00Z"), etag: '"etag-a"', size: 16 * 1024 * 1024 },
+  { part: 2, lastModified: new Date("2026-11-30T10:01:00Z"), etag: '"etag-b"', size: 1024 },
+];
+
+mock.module("../../../src/lib/minio_storage/clients", () => ({
+  minio: {
+    listParts: async () => v8Parts,
+  },
+}));
+
+const {
   completeMultipart,
+  listMultipartParts,
   MAX_PART_SIZE,
   MAX_PARTS,
   MIN_PART_SIZE,
   partSizeFor,
-} from "../../../src/lib/minio_storage/multipart";
+} = await import("../../../src/lib/minio_storage/multipart");
 
 const MEBI = 1024 * 1024;
 const GIB = 1024 * MEBI;
@@ -30,6 +43,15 @@ describe("part size", () => {
       expect(part % MEBI).toBe(0);
       expect(Math.ceil(size / part)).toBeLessThanOrEqual(MAX_PARTS);
     }
+  });
+});
+
+describe("list parts", () => {
+  // v8 returns the array directly; a re-introduced .objects unwrap
+  // resolves undefined and must fail here, not in a 500 on finalize
+  test("resolves the plain array minio v8 returns, untouched", async () => {
+    const listed = await listMultipartParts("bucket", "clip.mp4", "upload-1");
+    expect(listed).toBe(v8Parts);
   });
 });
 

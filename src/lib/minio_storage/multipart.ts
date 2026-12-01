@@ -46,7 +46,8 @@ export interface UploadedPart {
 
 // assemble the object; S3 rejects an empty part list
 // Parts already stored for an upload. The v8 typings keep listParts
-// protected on TypedClient although the runtime client has it.
+// protected on TypedClient although the runtime client has it, and v8
+// resolves the plain parts array - there is no { objects } wrapper.
 export type ListedPart = { part: number; etag?: string; size?: number };
 
 export async function listMultipartParts(
@@ -55,13 +56,9 @@ export async function listMultipartParts(
   uploadId: string,
 ): Promise<ListedPart[]> {
   const client = minio as unknown as {
-    listParts(
-      bucket: string,
-      key: string,
-      uploadId: string,
-    ): Promise<{ objects: ListedPart[] }>;
+    listParts(bucket: string, key: string, uploadId: string): Promise<ListedPart[]>;
   };
-  return (await client.listParts(bucket, key, uploadId)).objects;
+  return client.listParts(bucket, key, uploadId);
 }
 
 export async function completeMultipart(
