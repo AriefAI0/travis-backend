@@ -1,71 +1,22 @@
-# Portainer Repository-method deploy target: one-shot schema push + app.
-# Postgres and MinIO run as their own containers — create the shared
-# network first: docker network create travis
+# Phase-1 stack: app + minio ONLY — no postgres/redis (spec D13).
+# Buckets are bootstrapped by the app itself (ensureBuckets at startup),
+# so no mc/init container is needed.
 services:
-  # one-shot: preflight-checks postgres+minio, applies pending migrations, then exits.
-  # drizzle.config.ts imports src/config/env, so all four vars must parse.
-  migrate:
-    build:
-      context: .
-      target: migrate
-      network: host # buildkit sandbox must reach apt like the host does
-    image: travis-backend:migrate
-    environment:
-      DATABASE_URL: ${DATABASE_URL}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
-      # drizzle.config.ts imports src/config/env, so these are required here too
-      PLAYBACK_TOKEN_SECRET: ${PLAYBACK_TOKEN_SECRET}
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
-      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:8788}
-    networks:
-      - travis
-    # auto-retry on failure (backoff caps at 1m); exit 0 stays down
-    restart: "on-failure"
-
   app:
-    build:
-      context: .
-      target: runtime
-      network: host # buildkit sandbox must reach apt like the host does
-    image: travis-backend:dev
-    container_name: travis-backend
+    build: .
     ports:
-      - "8788:8788"
-    # only the required vars — the rest default in src/config/env.ts
+      - "${PORT:-8788}:${PORT:-8788}"
+    # .env drives everything; only the endpoint is overridden for the
+    # compose network (MinIO is a sibling container, not the host's :9002)
+    env_file: .env
     environment:
-      DATABASE_URL: ${DATABASE_URL}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
-      # recording v2 cutover flag (default off; .env controls it)
-      RECORDING_V2_ENABLED: ${RECORDING_V2_ENABLED:-false}
-      # required at boot: signed playback tokens carry no other authority
-      PLAYBACK_TOKEN_SECRET: ${PLAYBACK_TOKEN_SECRET}
-      # required at boot: signs every session token better-auth issues
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
-      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:8788}
-      # The first admin, seeded once on an empty account table. Required here
-      # so a fresh deploy cannot come up with nobody able to sign in.
-      ADMIN_EMAIL: ${ADMIN_EMAIL:?set the first admin email}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set the first admin password}
-      ADMIN_NAME: ${ADMIN_NAME:-Administrator}
-      # The admin's login handle. Optional: unset arrives as "", read as absent.
-      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
-      # browser origins allowed to fetch HLS; defaults to the dev renderer
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,null}
-      # excel export scratch space; boot clears this directory and nothing else
-      EXCEL_EXPORT_SCRATCH_DIR: /app/data/excel-export
+      MINIO_ENDPOINT: http://minio:9000
     volumes:
-      - app-data:/app/data # sqlite tracker + finalize tmp survive redeploys
-    networks:
-      - travis
-    restart: always
-    # flow: schema push finishes > app boots with tables in place
+      - app-data:/app/data # sqlite tracker + finalize tmp
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:'+(process.env.PORT||8788)+'/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))\""]
       interval: 10s
@@ -73,9 +24,25 @@ services:
       retries: 3
       start_period: 15s
 
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000" # S3 API — app talks to this via the compose network
+      - "9001:9001" # web console
+    # same creds the app uses — interpolate from .env so there is one source
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
 volumes:
   app-data:
-
-networks:
-  travis:
-    external: true
+  minio-data:

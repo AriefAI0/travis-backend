@@ -46,12 +46,8 @@ skills-lock.json
 .agents/
 .superpowers/
 CLAUDE.md
-.handoff/
+
 
 native/gst-controller/build/
 native/gst-controller/resources/
 
-
-# agent session artifacts
-.pi/
-package-lock.json

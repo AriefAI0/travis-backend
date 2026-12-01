@@ -17,24 +17,9 @@ export const formatResultValue = (
   }
 
   switch (inspectionTypeCode) {
-    // mirrors the tool's own generateGviSummary
-    case "GVI": {
-      const depth = detail.depthEl != null ? `Depth EL: ${detail.depthEl}, ` : "";
-      const cp = detail.gviCp != null ? `${detail.gviCp} mV` : "N/A";
-      const condition = detail.condition === "ok" ? "Good Condition" : "Visual Damage";
-
-      return `${depth}CP: ${cp}, ${condition}`;
-    }
+    case "GVI":
+      return detail.condition === "ok" ? "Good Condition" : "Visual Damage";
     case "CVI": {
-      // schema-update model: member type per position, CP per finding
-      const types = detail.memberTypes?.length
-        ? [...new Set(detail.memberTypes)].map((type) => type.toUpperCase()).join(", ")
-        : "CHORD";
-      const cp = detail.cpValues?.find((value) => value != null) ?? null;
-
-      return `${types} | CP ${cp == null ? "N/A" : `${cp} mV`}`;
-    }
-    case "DVI": {
       const memberType = detail.memberType ?? "chord";
       const cpText = detail.cpPotentialMv != null
         ? `${detail.cpPotentialMv} mV`
@@ -47,34 +32,11 @@ export const formatResultValue = (
     case "FMD":
       return detail.initialAttempt === "dry" ? "Dry" :
       detail.initialAttempt === "flooded" ? "Flooded" : "N/A";
-    case "SCOUR": {
-      const leg1 = detail.expLeg1 === "yes" ? "Exposed" : "Not exposed";
-      const leg2 = detail.expLeg2 === "yes" ? "Exposed" : "Not exposed";
-
-      return `${detail.locationLeg1 ?? "Leg 1"}: ${leg1} | ${detail.locationLeg2 ?? "Leg 2"}: ${leg2}`;
-    }
+    case "SCOUR":
+      return detail.exposedPile === "exposed" ? "Exposed" :
+      detail.exposedPile === "not_exposed" ? "Not exposed" : "N/A";
     case "MGI":
       return detail.noMgObserved ? "No MG" : `${detail.findingCount ?? 0} findings`;
-    case "BSI":
-      return detail.clampType ?? "—";
-    case "CGB":
-      return detail.movement === "yes" ? "Movement" : detail.debris === "yes" ? "Debris" : "Clear";
-    case "RISER":
-      return detail.coatingStatus === "present"
-        ? "Coating present"
-        : detail.anomaly === "yes"
-          ? "Anomaly"
-          : "No anomaly";
-    case "CAISSON":
-      return detail.gratingBlockage
-        ? `Grating ${detail.gratingBlockage.replace("_", "-")}%`
-        : detail.visualDamage
-          ? "Visual damage"
-          : "No damage";
-    case "SEABED":
-      return `${detail.seabedFindings?.length ?? 0} findings`;
-    case "PIPELINE":
-      return detail.location || `${detail.pipelineFindings?.length ?? 0} findings`;
     default:
       return "—";
   }

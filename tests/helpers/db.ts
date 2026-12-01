@@ -5,11 +5,8 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { env } from "../../src/config/env";
 import * as schema from "../../src/db/schema";
-import { authTables } from "../../src/lib/auth/schema";
 
-const fullSchema = { ...schema, ...authTables };
-
-export type TestDb = NodePgDatabase<typeof fullSchema>;
+export type TestDb = NodePgDatabase<typeof schema>;
 
 const TEST_DB_NAME = "travis_test";
 
@@ -22,11 +19,6 @@ const withDbName = (name: string) => {
 
 // connection string for the test DB (counting client opens its own)
 export const testDatabaseUrl = withDbName(TEST_DB_NAME);
-
-// The seeded default org. project.organization_id is NOT NULL, so every test
-// that inserts a project hangs off this. Set in ensureTestDatabase, which each
-// file runs in beforeAll — callers only read it inside a hook or a test.
-export let testOrgId = 0;
 
 // create travis_test if missing + apply committed migrations (idempotent)
 export const ensureTestDatabase = async () => {
@@ -42,81 +34,37 @@ export const ensureTestDatabase = async () => {
   await admin.end();
 
   const bootPool = new pg.Pool({ connectionString: withDbName(TEST_DB_NAME), max: 1 });
-  await migrate(drizzle(bootPool, { schema: fullSchema }), {
+  await migrate(drizzle(bootPool, { schema }), {
     migrationsFolder: new URL("../../migrations", import.meta.url).pathname,
   });
-  // 0003 seeds 'default'; read it back rather than assume an id
-  const seeded = await bootPool.query<{ organization_id: number }>(
-    `SELECT organization_id FROM organization WHERE name = 'default' LIMIT 1`,
-  );
-  testOrgId = seeded.rows[0]?.organization_id ?? 0;
   await bootPool.end();
 };
 
 // shared pool for the suite; max 1 keeps query counting deterministic
 const pool = new pg.Pool({ connectionString: withDbName(TEST_DB_NAME), max: 1 });
-export const testDb: TestDb = drizzle(pool, { schema: fullSchema });
+export const testDb: TestDb = drizzle(pool, { schema });
 
-// FK dependency order: children first (app deleteOrder + typed details).
-// The auth block leads: every one of those rows hangs off auth_user.
+// FK dependency order: children first (app deleteOrder + typed details)
 const deleteOrder = [
-  schema.clipExportJob,
-  schema.clipMkvCache,
-  schema.clipEventMarker,
-  schema.recordingIngestSegment,
-  schema.recordingIngest,
   schema.videoClip,
   schema.resultImage,
   schema.resultMgiFinding,
   schema.resultMgi,
-  schema.resultGviMgiFinding,
-  schema.resultGviMgi,
-  schema.resultGviFinding,
-  schema.resultCviFinding,
   schema.resultCviPosition,
   schema.resultCvi,
-  schema.resultDviPosition,
-  schema.resultDvi,
   schema.resultGvi,
-  schema.resultCgb,
-  schema.resultRiser,
-  schema.resultCiGviAssociatedPipe,
-  schema.resultCiCpFinding,
-  schema.resultCi,
-  schema.resultSeabedFinding,
-  schema.resultSeabed,
-  schema.resultPipelineFinding,
-  schema.resultPipeline,
-  schema.resultBsiClampMissingBolt,
-  schema.resultBsiClampMissingWasher,
-  schema.resultBsiHingeMissingBolt,
-  schema.resultBsiHingeMissingWasher,
-  schema.resultBsi,
   schema.resultScour,
   schema.resultFmd,
   schema.resultCp,
   schema.result,
-  schema.inspectionFormField,
-  schema.inspectionForm,
-  schema.partCode,
-  schema.type,
-  schema.description,
-  schema.taskCode,
-  schema.taskGroup,
   schema.timelineThumbnail,
+  schema.masterVideo,
+  schema.sessionItem,
+  schema.item,
+  schema.component,
+  schema.asset,
   schema.session,
-  schema.report,
-  schema.excelExport,
   schema.project,
-
-  // auth block: last, and children first — auth_user goes after everything
-  // that references it
-  authTables.auditLog,
-  authTables.userPermission,
-  authTables.authSession,
-  authTables.authAccount,
-  authTables.authVerification,
-  authTables.authUser,
 ] as const;
 
 // wipe all rows between tests, FK-safe order

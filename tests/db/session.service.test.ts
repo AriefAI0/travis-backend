@@ -5,23 +5,26 @@ import {
   closeTestDatabase,
   ensureTestDatabase,
   testDb,
-  testOrgId,
   truncateTestDatabase,
 } from "../helpers/db";
 import * as schema from "../../src/db/schema";
-import { auditLog } from "../../src/lib/auth/schema";
 import {
   createSession,
+  createSessionItem,
   deleteSession,
+  deleteSessionItem,
   getSessionById,
   getSessionByProjectIdAndName,
+  getSessionItemById,
+  getSessionItemBySessionIdAndItemId,
+  listSessionItems,
+  listSessionItemsByItemId,
+  listSessionItemsBySessionId,
   listSessions,
   listSessionsByProjectId,
   updateSession,
+  updateSessionItem,
 } from "../../src/db/services/session.service";
-
-// No user exists at this level, so the audit rows are system writes.
-const caller = () => ({ organizationId: testOrgId, userId: null });
 
 describe("session.service", () => {
   beforeAll(ensureTestDatabase);
@@ -32,12 +35,12 @@ describe("session.service", () => {
   });
 
   it("assigns display numbers as per-project max + 1", async () => {
-    await testDb.insert(schema.project).values({ organizationId: testOrgId, displayNumber: 1, projectId: 1, title: "Project One" });
-    await testDb.insert(schema.project).values({ organizationId: testOrgId, displayNumber: 2, projectId: 2, title: "Project Two" });
+    await testDb.insert(schema.project).values({ projectId: 1, title: "Project One" });
+    await testDb.insert(schema.project).values({ projectId: 2, title: "Project Two" });
 
-    const first = await createSession({ projectId: 1, name: "Run 1" }, caller(), testDb);
-    const second = await createSession({ projectId: 1, name: "Run 2" }, caller(), testDb);
-    const otherProject = await createSession({ projectId: 2, name: "Run A" }, caller(), testDb);
+    const first = await createSession({ projectId: 1, name: "Run 1" }, testDb);
+    const second = await createSession({ projectId: 1, name: "Run 2" }, testDb);
+    const otherProject = await createSession({ projectId: 2, name: "Run A" }, testDb);
 
     expect(first).toMatchObject({ projectId: 1, displayNumber: 1 });
     expect(second).toMatchObject({ projectId: 1, displayNumber: 2 });
@@ -45,46 +48,129 @@ describe("session.service", () => {
     expect(otherProject).toMatchObject({ projectId: 2, displayNumber: 1 });
   });
 
-  it("refuses a session under another org's project", async () => {
-    const other = await testDb
-      .insert(schema.organization)
-      .values({ name: `other-${crypto.randomUUID()}` })
-      .returning()
-      .then((rows) => rows[0]!);
-    await testDb
-      .insert(schema.project)
-      .values({ organizationId: other.organizationId, displayNumber: 1, projectId: 9, title: "Theirs" });
+  it("supports CRUD for session and session item", async () => {
+    await testDb.insert(schema.project).values({
+      projectId: 1,
+      title: "Project Alpha",
+    });
 
-    await expect(createSession({ projectId: 9, name: "Trespass" }, caller(), testDb)).rejects.toThrow(
-      /Project not found/,
+    await testDb.insert(schema.asset).values({
+      assetId: 1,
+      projectId: 1,
+      name: "Platform A",
+    });
+
+    await testDb.insert(schema.component).values({
+      componentId: 10,
+      assetId: 1,
+      projectId: 1,
+      name: "Jacket Leg",
+    });
+
+    await testDb.insert(schema.item).values({
+      itemId: 100,
+      componentId: 10,
+      projectId: 1,
+      assetId: 1,
+      itemLabel: "JL-01",
+      status: "pending",
+    });
+
+    const createdSession = await createSession(
+      {
+        projectId: 1,
+        name: " Run 1 ",
+      },
+      testDb,
     );
-  });
 
-  it("records one audit row per write, in the caller's transaction", async () => {
-    await testDb.insert(schema.project).values({ organizationId: testOrgId, displayNumber: 1, projectId: 1, title: "Alpha" });
+    expect(createdSession).toMatchObject({
+      projectId: 1,
+      name: "Run 1",
+    });
+    expect(createdSession?.sessionId).toBeTypeOf("number");
+    expect(createdSession?.createdAt).toBeInstanceOf(Date);
+    expect(createdSession?.updatedAt).toBeInstanceOf(Date);
 
-    const created = await createSession({ projectId: 1, name: "Run 1" }, caller(), testDb);
-    await updateSession(created!.sessionId, { name: "Run 1 (edited)" }, caller(), testDb);
-    await deleteSession(created!.sessionId, caller(), testDb);
+    expect(await listSessions(testDb)).toHaveLength(1);
+    expect(await listSessionsByProjectId(1, testDb)).toHaveLength(1);
+    expect(await getSessionById(createdSession!.sessionId, testDb)).toMatchObject({
+      name: "Run 1",
+    });
+    expect(
+      await getSessionByProjectIdAndName(1, " Run 1 ", testDb),
+    ).toMatchObject({
+      sessionId: createdSession!.sessionId,
+    });
 
-    const rows = await testDb.select().from(auditLog).orderBy(auditLog.auditLogId);
-    expect(rows.map((row) => row.action)).toEqual(["create", "modify", "remove"]);
-    expect(rows.every((row) => row.organizationId === testOrgId)).toBe(true);
-    expect(rows[1]!.before).toMatchObject({ name: "Run 1" });
-    expect(rows[1]!.after).toMatchObject({ name: "Run 1 (edited)" });
-  });
+    const updatedSession = await updateSession(
+      createdSession!.sessionId,
+      {
+        name: " Run 1 Updated ",
+      },
+      testDb,
+    );
 
-  it("leaves no audit row when the transaction rolls back", async () => {
-    await testDb.insert(schema.project).values({ organizationId: testOrgId, displayNumber: 1, projectId: 1, title: "Alpha" });
+    expect(updatedSession).toMatchObject({
+      sessionId: createdSession!.sessionId,
+      name: "Run 1 Updated",
+    });
+    expect(updatedSession?.updatedAt).toBeInstanceOf(Date);
 
-    await expect(
-      testDb.transaction(async (tx) => {
-        await createSession({ projectId: 1, name: "Rolled back" }, caller(), tx);
-        throw new Error("boom");
-      }),
-    ).rejects.toThrow("boom");
+    const createdSessionItem = await createSessionItem(
+      {
+        sessionId: createdSession!.sessionId,
+        itemId: 100,
+      },
+      testDb,
+    );
 
-    expect(await testDb.select().from(schema.session)).toHaveLength(0);
-    expect(await testDb.select().from(auditLog)).toHaveLength(0);
+    expect(createdSessionItem).toMatchObject({
+      sessionId: createdSession!.sessionId,
+      itemId: 100,
+    });
+    expect(createdSessionItem?.sessionItemId).toBeTypeOf("number");
+
+    expect(await listSessionItems(testDb)).toHaveLength(1);
+    expect(
+      await listSessionItemsBySessionId(createdSession!.sessionId, testDb),
+    ).toHaveLength(1);
+    expect(await listSessionItemsByItemId(100, testDb)).toHaveLength(1);
+    expect(
+      await getSessionItemById(createdSessionItem!.sessionItemId, testDb),
+    ).toMatchObject({
+      itemId: 100,
+    });
+    expect(
+      await getSessionItemBySessionIdAndItemId(createdSession!.sessionId, 100, testDb),
+    ).toMatchObject({
+      sessionItemId: createdSessionItem!.sessionItemId,
+    });
+
+    const updatedSessionItem = await updateSessionItem(
+      createdSessionItem!.sessionItemId,
+      {
+        itemId: 100,
+      },
+      testDb,
+    );
+
+    expect(updatedSessionItem).toMatchObject({
+      sessionItemId: createdSessionItem!.sessionItemId,
+      itemId: 100,
+    });
+
+    expect(await deleteSessionItem(createdSessionItem!.sessionItemId, testDb)).toMatchObject({
+      sessionItemId: createdSessionItem!.sessionItemId,
+    });
+    expect(await deleteSession(createdSession!.sessionId, testDb)).toMatchObject({
+      sessionId: createdSession!.sessionId,
+    });
+
+    const remainingSession = await testDb.query.session.findFirst({
+      where: eq(schema.session.sessionId, createdSession!.sessionId),
+    });
+
+    expect(remainingSession).toBeUndefined();
   });
 });

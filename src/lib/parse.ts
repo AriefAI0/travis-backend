@@ -3,7 +3,6 @@ import { z } from "zod";
 import { AppError } from "./error";
 
 const idSchema = z.coerce.number().int().positive();
-const uuidSchema = z.string().uuid();
 
 // first zod issue as "path: message"
 const describe = (error: z.ZodError): string => {
@@ -34,19 +33,6 @@ export function parseId(c: Context, name: string): number {
   }
   return parsed.data;
 }
-
-// path uuid param -> uuid string. The column is uuid typed, so an unchecked
-// value reaches Postgres as a syntax error rather than a 404.
-export function parseUuid(c: Context, name: string): string {
-  const parsed = uuidSchema.safeParse(c.req.param(name));
-  if (!parsed.success) {
-    throw new AppError(400, "validation_error", `${name}: expected uuid`);
-  }
-  return parsed.data;
-}
-
-// A uuid test with no request behind it, for a path param a page serve reads.
-export const isUuid = (value: string): boolean => uuidSchema.safeParse(value).success;
 
 // query object via schema (validation_error otherwise)
 export function parseQuery<S extends z.ZodType>(c: Context, schema: S): z.output<S> {

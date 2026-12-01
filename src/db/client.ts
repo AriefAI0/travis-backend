@@ -3,16 +3,11 @@ import type { ExtractTablesWithRelations } from "drizzle-orm";
 import { Pool } from "pg"; // pg = postgres driver, for drizzle-orm to use under the hood
 import { env } from "../config/env";
 import * as schema from "./schema";
-import { authTables } from "../lib/auth/schema";
-
-// One registry for both schema files. Keys are export names, so nothing here
-// shadows the domain's `session`.
-export const fullSchema = { ...schema, ...authTables };
 
 // Pooling connection for db
 export const pool = new Pool({ connectionString: env.DATABASE_URL });
 
-export const db = drizzle(pool, { schema: fullSchema });
+export const db = drizzle(pool, { schema });
 
 // Readiness probe — one round trip, no schema involved.
 export async function pingDb(): Promise<boolean> {
@@ -24,9 +19,7 @@ export async function pingDb(): Promise<boolean> {
   }
 }
 
-export type Db = NodePgDatabase<typeof fullSchema>;
+export type Db = NodePgDatabase<typeof schema>;
 
 // typesafe transaction type, for use in functions that accept either a db or a transaction
-export type DbOrTx =
-  | Db
-  | NodePgTransaction<typeof fullSchema, ExtractTablesWithRelations<typeof fullSchema>>;
+export type DbOrTx = Db | NodePgTransaction<typeof schema, ExtractTablesWithRelations<typeof schema>>;

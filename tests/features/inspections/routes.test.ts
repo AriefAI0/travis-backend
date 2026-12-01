@@ -1,638 +1,422 @@
-import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, afterAll, describe, expect, it } from "bun:test";
+import { eq } from "drizzle-orm";
 
 import { appFor } from "../../helpers/app";
 import {
   closeTestDatabase,
   ensureTestDatabase,
   testDb,
-  testOrgId,
   truncateTestDatabase,
 } from "../../helpers/db";
-import { bearer, createTestUser } from "../../helpers/auth";
 import { json } from "../../helpers/json";
 import { inspectionRoutes } from "../../../src/features/inspections/routes";
-import { inspectionFormRoutes } from "../../../src/features/inspection-forms/routes";
-import { projectRoutes } from "../../../src/features/projects/routes";
-import { resultRoutes } from "../../../src/features/results/routes";
 import * as schema from "../../../src/db/schema";
 
-const app = appFor(
-  testDb,
-  inspectionRoutes,
-  inspectionFormRoutes,
-  projectRoutes,
-  resultRoutes,
-);
+const app = appFor(testDb, inspectionRoutes);
 
-// minted per test in beforeEach; a result detail read now carries it
-let resultToken = "";
+const startBody = (code: string, extra: Record<string, unknown> = {}) => ({
+  sessionId: 101,
+  itemId: 100,
+  inspectionTypeCode: code,
+  ...extra,
+});
 
-const post = async (path: string, body: unknown) =>
-  authRequest(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+// project > asset > component > item > session, master on 'recording'
+const seedHierarchy = async (withMaster = true) => {
+  await testDb.insert(schema.project).values({ projectId: 1, title: "Alpha" });
+  await testDb.insert(schema.asset).values({ assetId: 11, projectId: 1, name: "Platform A" });
+  await testDb.insert(schema.component).values({
+    componentId: 21,
+    assetId: 11,
+    projectId: 1,
+    name: "Jacket Leg",
   });
-
-// the GVI tool's own shape: a depth scalar, CP readings as findings
-const GVI_PAYLOAD = {
-  kind: "gvi",
-  version: 1,
-  depthEl: 12.5,
-  gviCP: [{ value: 120, remark: "", method: "contact" }],
-  condition: "ok",
-};
-
-// project > task group > task code > main component > branch > component code
-// plus session and a capturing master, all with fixed ids
-const seedWorld = async (withMaster = true) => {
-  await testDb.insert(schema.project).values({ organizationId: testOrgId, displayNumber: 1, projectId: 1, title: "Alpha" });
-  await testDb.insert(schema.taskGroup).values({ taskGroupId: 10, projectId: 1, code: "100" });
-  await testDb.insert(schema.taskCode).values({ taskCodeId: 20, taskGroupId: 10, code: "101" });
-  await testDb.insert(schema.description).values({ descriptionId: 30, taskCodeId: 20, label: "Row A" });
-  await testDb.insert(schema.type).values({ typeId: 50, descriptionId: 30, code: "VDM" });
-  await testDb.insert(schema.partCode).values({ partCodeId: 60, typeId: 50, code: "101-105" });
-  // second main component for layer/duplicate probes
-  await testDb.insert(schema.description).values({ descriptionId: 31, taskCodeId: 20, label: "Row B" });
-
-  await testDb.insert(schema.session).values({ displayNumber: 1, sessionId: 101, projectId: 1, name: "Run 1", startEpoch: 1000 });
+  await testDb.insert(schema.item).values({
+    itemId: 100,
+    componentId: 21,
+    projectId: 1,
+    assetId: 11,
+    itemLabel: "JL-01",
+    status: "pending",
+  });
+  await testDb.insert(schema.session).values({ sessionId: 101, projectId: 1, name: "Run 1" });
   if (withMaster) {
-    await testDb.insert(schema.recordingIngest).values({
-      kind: "master",
+    await testDb.insert(schema.masterVideo).values({
+      masterVideoId: 1,
       sessionId: 101,
-      ticketHash: "b".repeat(64),
-      keyDate: "2026-09-24",
-      keyPrefix: "1/1/1/2026/09/24/master/1",
+      startEpoch: 1000,
+      recordingStatus: "recording",
     });
   }
 };
 
-const startInspection = (extra: Record<string, unknown>) =>
-  post("/api/v1/inspections/start", {
-    sessionId: 101,
-    layer: 1,
-    inspectionTypeCode: "GVI",
-    descriptionId: 30,
-    masterStartMs: 0,
-    ...extra,
+// start an inspection and return its resultId
+const startInspection = async (code: string) => {
+  const res = await app.request("/api/v1/inspections/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(startBody(code)),
   });
+  expect(res.status).toBe(201);
+  const { data } = await json(res);
+  return data.resultId as number;
+};
 
-// flow: start guards > stop validation > cancel > active list
+const stopInspection = async (resultId: number, payload: unknown) => {
+  return app.request(`/api/v1/inspections/${resultId}/stop`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ payload }),
+  });
+};
+
+// valid payload per type, sourced from the app's tool types
+const validPayloads: Record<string, unknown> = {
+  GVI: { kind: "gvi", version: 1, gviCP: 120, gviUT: null, condition: "ok" },
+  CVI: {
+    kind: "cvi",
+    version: 1,
+    datumReference: "Datum A",
+    memberType: "chord",
+    positions: [{ clockPosition: "12", utMm: 12.5, findings: "clean" }],
+    cpPotentialMv: null,
+  },
+  MGI: {
+    kind: "mgi",
+    version: 1,
+    findings: [
+      { id: "f1", growthType: "soft", species: "barnacle", coveragePercent: 40, thicknessMm: 25 },
+    ],
+    criteria: { preset: "project_default" },
+    noMgObserved: false,
+  },
+  CP: {
+    kind: "cp",
+    version: 1,
+    anodeType: "alu",
+    voltageMv: -850,
+    depletion: "none",
+    anodeWidth: 10,
+  },
+  FMD: {
+    kind: "fmd",
+    version: 1,
+    depthEl: 2.5,
+    initialAttempt: "dry",
+    additionalAttempt1: "flooded",
+    additionalAttempt2: "na",
+    additionalAttempt3: "na",
+  },
+  SCOUR: {
+    kind: "scour",
+    version: 1,
+    exposedPile: "exposed",
+    exposedPileHeight: 1.2,
+    heightLeg1: null,
+    heightMidpoint: null,
+    heightLeg2: null,
+  },
+};
+
+// one field broken per type: wrong enum, wrong type, or missing field
+const invalidPayloads: Record<string, unknown> = {
+  GVI: { kind: "gvi", version: 1, condition: "broken" },
+  CVI: {
+    kind: "cvi",
+    version: 1,
+    datumReference: "Datum A",
+    memberType: "chord",
+    positions: [{ clockPosition: "5", utMm: 1, findings: "x" }],
+    cpPotentialMv: null,
+  },
+  MGI: {
+    kind: "mgi",
+    version: 1,
+    findings: [],
+    criteria: { preset: "bogus" },
+    noMgObserved: false,
+  },
+  CP: { kind: "cp", version: 1, anodeType: "alu", voltageMv: "850", depletion: "none" },
+  FMD: {
+    kind: "fmd",
+    version: 1,
+    depthEl: 1,
+    initialAttempt: "wet",
+    additionalAttempt1: "dry",
+    additionalAttempt2: "dry",
+    additionalAttempt3: "dry",
+  },
+  SCOUR: {
+    kind: "scour",
+    version: 1,
+    exposedPile: "maybe",
+    exposedPileHeight: null,
+    heightLeg1: null,
+    heightMidpoint: null,
+    heightLeg2: null,
+  },
+};
+
+// CTI table per code, for direct row checks
+const detailTables = {
+  GVI: schema.resultGvi,
+  CVI: schema.resultCvi,
+  MGI: schema.resultMgi,
+  CP: schema.resultCp,
+  FMD: schema.resultFmd,
+  SCOUR: schema.resultScour,
+} as const;
+
 describe("inspections routes", () => {
   beforeAll(ensureTestDatabase);
   afterAll(closeTestDatabase);
-  beforeEach(async () => {
-    await truncateTestDatabase();
-    resultToken = (await createTestUser({ preset: "Operator" })).token;
-  });
+  beforeEach(truncateTestDatabase);
 
-  it("starts an inspection with a target and pins the current form version", async () => {
-    await seedWorld();
+  it("start answers 201 with the result row and resolved denorm ids", async () => {
+    await seedHierarchy();
 
-    const res = await startInspection({});
+    const res = await app.request("/api/v1/inspections/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startBody("CVI", { remarks: "first pass" })),
+    });
     expect(res.status).toBe(201);
-    const row = (await json(res)).data as Record<string, any>;
-    expect(row.layer).toBe(1);
-    expect(row.descriptionId).toBe(30);
-    expect(row.inspectionFormId).not.toBeNull();
-    expect(row.masterStartMs).toBe(0);
-    expect(row.masterEndMs).toBeNull();
-  });
-
-  it("rejects a duplicate active target and type", async () => {
-    await seedWorld();
-    await startInspection({});
-
-    const dup = await startInspection({});
-    expect(dup.status).toBe(409);
-    expect((await json(dup)).data).toBeUndefined();
-  });
-
-  it("rejects a second active inspection on the same layer and a layer above two", async () => {
-    await seedWorld();
-    await startInspection({});
-
-    const sameLayer = await startInspection({ descriptionId: 31 });
-    expect(sameLayer.status).toBe(409);
-    const sameLayerBody = (await json(sameLayer)) as Record<string, any>;
-    expect(sameLayerBody.code ?? sameLayerBody.error?.code ?? "layer_in_use").toContain("layer_in_use");
-
-    // 2-layer cap: layer 2 is the one ad-hoc child, a third is refused
-    const layerThree = await startInspection({ layer: 3, descriptionId: 31 });
-    expect(layerThree.status).toBe(400);
-
-    const tooHigh = await startInspection({ layer: 4, descriptionId: 31 });
-    expect(tooHigh.status).toBe(400);
-  });
-
-  it("requires a master video", async () => {
-    await seedWorld(false);
-    const noMaster = await startInspection({});
-    expect(noMaster.status).toBe(409);
-  });
-
-  it("requires exactly one target", async () => {
-    await seedWorld();
-    const both = await startInspection({ partCodeId: 60 });
-    expect(both.status).toBe(400);
-    const neither = await post("/api/v1/inspections/start", {
-      sessionId: 101,
-      layer: 1,
-      inspectionTypeCode: "GVI",
-      masterStartMs: 0,
-    });
-    expect(neither.status).toBe(400);
-  });
-
-  it("starts a component-code inspection on layer 2", async () => {
-    await seedWorld();
-    await startInspection({});
-
-    const child = await startInspection({ layer: 2, descriptionId: undefined, partCodeId: 60 });
-    expect(child.status).toBe(201);
-    const row = (await json(child)).data as Record<string, any>;
-    expect(row.partCodeId).toBe(60);
-    expect(row.descriptionId).toBeNull();
-  });
-
-  it("stops with validated custom values and anchors the master end", async () => {
-    await seedWorld();
-
-    // add a required custom field through the form surface
-    await post("/api/v1/projects/1/inspection-forms/GVI/versions", {
-      customFields: [{ label: "Clamp note", dataType: "text", required: true, displayOrder: 0 }],
-    });
-    const form = (await json(await authRequest("/api/v1/projects/1/inspection-forms/GVI")))
-      .data as Record<string, any>;
-    const clampNote = form.fields.find((f: Record<string, any>) => f.label === "Clamp note");
-
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-
-    const missing = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-    });
-    expect(missing.status).toBe(400);
-
-    const wrongType = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { [clampNote.inspectionFormFieldId]: 7 },
-      masterEndMs: 5000,
-    });
-    expect(wrongType.status).toBe(400);
-
-    const unknown = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { "999999": "x" },
-      masterEndMs: 5000,
-    });
-    expect(unknown.status).toBe(400);
-
-    const stopped = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { [clampNote.inspectionFormFieldId]: "surface corrosion" },
-      masterEndMs: 5000,
-    });
-    expect(stopped.status).toBe(200);
-    const row = (await json(stopped)).data as Record<string, any>;
-    expect(row.masterEndMs).toBe(5000);
-    expect(row.customValues[clampNote.inspectionFormFieldId]).toBe("surface corrosion");
-
-    const doubleStop = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 6000,
-    });
-    expect(doubleStop.status).toBe(409);
-  });
-
-  it("saves clip markers atomically and clamps them to known footage", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-    await testDb.insert(schema.videoClip).values({
-      clipId: 9001,
-      resultId,
-      sessionId: 101,
-      startOffsetMs: 1000,
-      endOffsetMs: 5000,
-    });
-
-    const stopped = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      eventMarkers: [
-        { clipId: 9001, positionMs: 500 },
-        { clipId: 9001, positionMs: 500 },
-        { clipId: 9001, positionMs: 9000 },
-      ],
-    });
-
-    expect(stopped.status).toBe(200);
-    const markers = await testDb.query.clipEventMarker.findMany({
-      orderBy: (marker, { asc }) => [asc(marker.markerId)],
-    });
-    expect(markers.map((marker) => marker.positionMs)).toEqual([500, 500, 4000]);
-  });
-
-  it("rejects a foreign clip marker before closing the result", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-    await testDb.insert(schema.result).values({
-      displayNumber: 5002,
-      resultId: 5002,
-      inspectionTypeCode: "GVI",
-      descriptionId: 30,
-      layer: 1,
-      masterStartMs: 0,
+    const body = await json(res);
+    expect(body.ok).toBe(true);
+    expect(body.data).toMatchObject({
       projectId: 1,
+      assetId: 11,
+      componentId: 21,
+      itemId: 100,
       sessionId: 101,
+      inspectionTypeCode: "CVI",
+      remarks: "first pass",
     });
-    await testDb.insert(schema.videoClip).values([
-      {
-        clipId: 9001,
-        resultId,
-        sessionId: 101,
-        startOffsetMs: 0,
-        endOffsetMs: 5000,
-      },
-      {
-        clipId: 9002,
-        resultId: 5002,
-        sessionId: 101,
-        startOffsetMs: 0,
-        endOffsetMs: 5000,
-      },
-    ]);
-
-    const rejected = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      eventMarkers: [
-        { clipId: 9001, positionMs: 500 },
-        { clipId: 9002, positionMs: 500 },
-      ],
-    });
-
-    expect(rejected.status).toBe(400);
-    const untouched = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, resultId),
-    });
-    expect(untouched?.masterEndMs).toBeNull();
-    expect(await testDb.query.clipEventMarker.findMany()).toEqual([]);
+    // no clip row — MinIO create owns it
+    const clips = await testDb.select().from(schema.videoClip);
+    expect(clips).toHaveLength(0);
   });
 
-  it("checks markers on a dry run without writing them", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-    await testDb.insert(schema.videoClip).values({
-      clipId: 9001,
-      resultId,
-      sessionId: 101,
-      startOffsetMs: 0,
-      endOffsetMs: 3000,
-    });
+  it("start without a master recording is 409 no_master_video", async () => {
+    await seedHierarchy(false);
 
-    const pass = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      eventMarkers: [{ clipId: 9001, positionMs: 500 }],
-      dryRun: true,
+    const res = await app.request("/api/v1/inspections/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startBody("CVI")),
     });
-    expect(pass.status).toBe(200);
-    expect(await testDb.query.clipEventMarker.findMany()).toEqual([]);
+    expect(res.status).toBe(409);
+    const body = await json(res);
+    expect(body.code).toBe("no_master_video");
+    // nothing written behind the refusal
+    expect(await testDb.select().from(schema.result)).toHaveLength(0);
+    expect(await testDb.select().from(schema.sessionItem)).toHaveLength(0);
   });
 
-  it("cancels an open inspection and removes the row", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
+  it("a duplicate start on the same pair is 409 inspection_in_progress", async () => {
+    await seedHierarchy();
+    await startInspection("CVI");
 
-    const cancel = await post(`/api/v1/inspections/${resultId}/cancel`, {});
-    expect(cancel.status).toBe(200);
-
-    const active = (await json(await authRequest("/api/v1/sessions/101/inspections/active")))
-      .data as unknown[];
-    expect(active).toHaveLength(0);
+    const res = await app.request("/api/v1/inspections/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startBody("CVI")),
+    });
+    expect(res.status).toBe(409);
+    const body = await json(res);
+    expect(body.code).toBe("inspection_in_progress");
   });
 
-  it("persists the stop payload verbatim", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
+  it("start with an unknown type code is 400 validation_error", async () => {
+    await seedHierarchy();
 
-    const stopped = await post(`/api/v1/inspections/${resultId}/stop`, {
-      remarks: "seen from the deck",
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 4200,
-    });
-    expect(stopped.status).toBe(200);
-
-    const row = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, resultId),
-    });
-    expect(row?.submittedPayload).toEqual(GVI_PAYLOAD);
-    expect(row?.remarks).toBe("seen from the deck");
-  });
-
-  it("stores the submit-time result class and defaults an omitted one to normal", async () => {
-    await seedWorld();
-
-    const anomaly = await startInspection({});
-    const anomalyId = (await json(anomaly)).data.resultId as number;
-    const stopped = await post(`/api/v1/inspections/${anomalyId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      resultClass: "anomaly",
-    });
-    expect(stopped.status).toBe(200);
-
-    const anomalyRow = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, anomalyId),
-    });
-    expect(anomalyRow?.resultClass).toBe("anomaly");
-
-    // an omitted class keeps the column default, so every existing caller holds
-    const plain = await startInspection({ layer: 2, descriptionId: undefined, partCodeId: 60 });
-    const plainId = (await json(plain)).data.resultId as number;
-    const plainStop = await post(`/api/v1/inspections/${plainId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 6000,
-    });
-    expect(plainStop.status).toBe(200);
-
-    const plainRow = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, plainId),
-    });
-    expect(plainRow?.resultClass).toBe("normal");
-  });
-
-  it("rejects an unknown result class", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-
-    const res = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      resultClass: "critical",
+    const res = await app.request("/api/v1/inspections/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startBody("XYZ")),
     });
     expect(res.status).toBe(400);
+    const body = await json(res);
+    expect(body.code).toBe("validation_error");
   });
 
-  it("validates the class on a dry run without writing it", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
+  it("active returns the open result, then null after stop", async () => {
+    await seedHierarchy();
+    const resultId = await startInspection("GVI");
+    const query = "sessionId=101&itemId=100&inspectionTypeCode=GVI";
 
-    const bad = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      resultClass: "critical",
-      dryRun: true,
-    });
-    expect(bad.status).toBe(400);
+    const open = await app.request(`/api/v1/inspections/active?${query}`);
+    expect(open.status).toBe(200);
+    const openBody = await json(open);
+    expect(openBody.data.resultId).toBe(resultId);
 
-    const pass = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      resultClass: "anomaly",
-      dryRun: true,
-    });
-    expect(pass.status).toBe(200);
+    await stopInspection(resultId, validPayloads.GVI);
 
-    const untouched = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, resultId),
-    });
-    expect(untouched?.resultClass).toBe("normal");
-    expect(untouched?.masterEndMs).toBeNull();
+    const closed = await app.request(`/api/v1/inspections/active?${query}`);
+    expect(closed.status).toBe(200);
+    expect((await json(closed)).data).toBeNull();
   });
 
-  // Continue prefills from this read, so the class must ride it
-  it("returns the stored class on the form-state read", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-    await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      resultClass: "anomaly",
-    });
+  it("active never creates the session_item — an unknown pair is null", async () => {
+    await seedHierarchy();
 
-    const res = await authRequest(`/api/v1/results/${resultId}/form-state`);
+    const res = await app.request(
+      "/api/v1/inspections/active?sessionId=101&itemId=100&inspectionTypeCode=GVI",
+    );
     expect(res.status).toBe(200);
-    const state = (await json(res)).data as Record<string, any>;
-    expect(state.resultClass).toBe("anomaly");
+    expect((await json(res)).data).toBeNull();
+    expect(await testDb.select().from(schema.sessionItem)).toHaveLength(0);
   });
 
-  it("dry-run fails exactly where the real stop fails, and writes nothing", async () => {
-    await seedWorld();
-    await post("/api/v1/projects/1/inspection-forms/GVI/versions", {
-      customFields: [{ label: "Clamp note", dataType: "text", required: true, displayOrder: 0 }],
-    });
-    const form = (await json(await authRequest("/api/v1/projects/1/inspection-forms/GVI")))
-      .data as Record<string, any>;
-    const clampNote = form.fields.find((f: Record<string, any>) => f.label === "Clamp note");
+  it("stop writes the detail, updates remarks, and answers 200", async () => {
+    await seedHierarchy();
+    const resultId = await startInspection("GVI");
 
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-
-    // the two drafts that failed live: a required value missing, and a null payload
-    const badValues = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 5000,
-      dryRun: true,
+    const res = await app.request(`/api/v1/inspections/${resultId}/stop`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ remarks: "done", payload: validPayloads.GVI }),
     });
-    expect(badValues.status).toBe(400);
+    expect(res.status).toBe(200);
+    const body = await json(res);
+    expect(body.data.remarks).toBe("done");
 
-    const badPayload = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: null,
-      customValues: { [clampNote.inspectionFormFieldId]: "note" },
-      masterEndMs: 5000,
-      dryRun: true,
-    });
-    expect(badPayload.status).toBe(400);
-    expect((await json(badPayload)).code).toBe("payload_invalid");
-
-    const pass = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { [clampNote.inspectionFormFieldId]: "note" },
-      masterEndMs: 5000,
-      dryRun: true,
-    });
-    expect(pass.status).toBe(200);
-
-    // a passing dry-run leaves the row open, so the real stop still works
-    const untouched = await testDb.query.result.findFirst({
-      where: eq(schema.result.resultId, resultId),
-    });
-    expect(untouched?.masterEndMs).toBeNull();
-    expect(untouched?.submittedPayload).toBeNull();
-
-    const real = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { [clampNote.inspectionFormFieldId]: "note" },
-      masterEndMs: 5000,
-    });
-    expect(real.status).toBe(200);
+    const detail = await testDb
+      .select()
+      .from(schema.resultGvi)
+      .where(eq(schema.resultGvi.resultId, resultId));
+    expect(detail).toHaveLength(1);
+    expect(detail[0]).toMatchObject({ gviCP: 120, gviUT: null, condition: "ok" });
   });
 
-  it("lists active inspections with layer and target", async () => {
-    await seedWorld();
-    await startInspection({});
-    await startInspection({ layer: 2, descriptionId: undefined, partCodeId: 60 });
+  it("a payload kind that disagrees with the result is 400 payload_type_mismatch", async () => {
+    await seedHierarchy();
+    const resultId = await startInspection("GVI");
 
-    const active = (await json(await authRequest("/api/v1/sessions/101/inspections/active")))
-      .data as Array<Record<string, any>>;
-    expect(active).toHaveLength(2);
-    expect(active.map((row) => row.layer).sort()).toEqual([1, 2]);
+    const res = await stopInspection(resultId, validPayloads.CVI);
+    expect(res.status).toBe(400);
+    const body = await json(res);
+    expect(body.code).toBe("payload_type_mismatch");
+    // the inspection stays open
+    const stillOpen = await app.request(
+      "/api/v1/inspections/active?sessionId=101&itemId=100&inspectionTypeCode=GVI",
+    );
+    expect((await json(stillOpen)).data).not.toBeNull();
   });
 
-  // one clip row per admission: a restart leaves the older take behind, and the
-  // stack must point at the take that is actually on the wire
-  it("reports a restarted result's newest take, preferring a live one", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
+  it("stop on a missing result is 404 not_found", async () => {
+    await seedHierarchy();
 
-    const seedTake = async (clipId: number, startOffsetMs: number, open: boolean) => {
-      await testDb.insert(schema.videoClip).values({
-        clipId,
-        resultId,
-        sessionId: 101,
-        startOffsetMs,
-        endOffsetMs: open ? null : startOffsetMs + 3000,
-      });
-      await testDb.insert(schema.recordingIngest).values({
-        kind: "clip",
-        clipId,
-        ticketHash: String(clipId).repeat(64).slice(0, 64),
-        keyDate: "2026-09-24",
-        keyPrefix: `p/take-${clipId}`,
-        closedAt: open ? null : new Date(),
-      });
-    };
-
-    await seedTake(700, 1000, false);
-    await seedTake(701, 90_000, true);
-
-    const active = (await json(await authRequest("/api/v1/sessions/101/inspections/active")))
-      .data as Array<Record<string, any>>;
-    expect(active[0]!.clip).toEqual({ clipId: 701, capturing: true });
+    const res = await stopInspection(999, validPayloads.GVI);
+    expect(res.status).toBe(404);
+    const body = await json(res);
+    expect(body.code).toBe("not_found");
   });
 
-  it("falls back to the newest take when no capture is on the wire", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
+  for (const code of Object.keys(validPayloads)) {
+    it(`stop accepts a valid ${code} payload`, async () => {
+      await seedHierarchy();
+      const resultId = await startInspection(code);
 
-    for (const [clipId, startOffsetMs] of [
-      [700, 1000],
-      [701, 90_000],
-    ] as const) {
-      await testDb.insert(schema.videoClip).values({
-        clipId,
-        resultId,
-        sessionId: 101,
-        startOffsetMs,
-        endOffsetMs: startOffsetMs + 3000,
-      });
-      await testDb.insert(schema.recordingIngest).values({
-        kind: "clip",
-        clipId,
-        ticketHash: String(clipId).repeat(64).slice(0, 64),
-        keyDate: "2026-09-24",
-        keyPrefix: `p/take-${clipId}`,
-        closedAt: new Date(),
-      });
-    }
+      const res = await stopInspection(resultId, validPayloads[code]);
+      expect(res.status).toBe(200);
 
-    const active = (await json(await authRequest("/api/v1/sessions/101/inspections/active")))
-      .data as Array<Record<string, any>>;
-    expect(active[0]!.clip).toEqual({ clipId: 701, capturing: false });
-  });
-
-  it("lets an open inspection adopt a form version saved mid-inspection", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-
-    // operator edits the form while the inspection is open
-    const saved = (await json(
-      await post("/api/v1/projects/1/inspection-forms/GVI/versions", {
-        customFields: [{ label: "Mid-flight note", dataType: "text", displayOrder: 0 }]
-      })
-    )).data as Record<string, any>;
-    const midField = saved.fields.find((f: Record<string, any>) => f.label === "Mid-flight note");
-
-    const stopped = await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: { [midField.inspectionFormFieldId]: "added mid-inspection" },
-      masterEndMs: 7000
-    });
-    expect(stopped.status).toBe(200);
-    const row = (await json(stopped)).data as Record<string, any>;
-    expect(row.inspectionFormId).toBe(saved.inspectionFormId);
-    expect(row.customValues[midField.inspectionFormFieldId]).toBe("added mid-inspection");
-  });
-
-  // regression: RESTRICT target FKs deadlocked project deletion once results existed
-  it("deletes a project that has results and tree data", async () => {
-    await seedWorld();
-    const started = await startInspection({});
-    const resultId = (await json(started)).data.resultId as number;
-    await post(`/api/v1/inspections/${resultId}/stop`, {
-      payload: GVI_PAYLOAD,
-      customValues: {},
-      masterEndMs: 1000
+      const detail = await testDb
+        .select()
+        .from(detailTables[code as keyof typeof detailTables])
+        .where(eq(detailTables[code as keyof typeof detailTables].resultId, resultId));
+      expect(detail).toHaveLength(1);
     });
 
-    // The recorder closes its ingest when it stops; the idle sweep closes one
-    // that went quiet. An open ingest refuses the project delete by design, so
-    // close it here the way production would before the operator deletes.
-    await testDb
-      .update(schema.recordingIngest)
-      .set({ closedAt: new Date() })
-      .where(eq(schema.recordingIngest.sessionId, 101));
+    it(`stop rejects an invalid ${code} payload`, async () => {
+      await seedHierarchy();
+      const resultId = await startInspection(code);
 
-    // The suite's own token is an Operator, which holds no `remove Project`,
-    // so this delete carries an Admin's bearer instead.
-    const admin = await createTestUser({ preset: "Admin" });
-    const deleted = await app.request("/api/v1/projects/1", {
-      method: "DELETE",
-      headers: bearer(admin.token),
+      const res = await stopInspection(resultId, invalidPayloads[code]);
+      expect(res.status).toBe(400);
+      const body = await json(res);
+      expect(body.code).toBe("validation_error");
+
+      // nothing written — the inspection stays open with no detail row
+      const detail = await testDb
+        .select()
+        .from(detailTables[code as keyof typeof detailTables])
+        .where(eq(detailTables[code as keyof typeof detailTables].resultId, resultId));
+      expect(detail).toHaveLength(0);
     });
-    expect(deleted.status).toBe(200);
+  }
 
-    const remaining = await testDb.query.result.findMany({ where: undefined });
-    expect(remaining).toHaveLength(0);
-    const remainingGroups = await testDb.query.taskGroup.findMany({ where: undefined });
-    expect(remainingGroups).toHaveLength(0);
+  it("cancel removes the result and answers 200", async () => {
+    await seedHierarchy();
+    const resultId = await startInspection("CVI");
+
+    const res = await app.request(`/api/v1/inspections/${resultId}/cancel`, {
+      method: "POST",
+    });
+    expect(res.status).toBe(200);
+    const body = await json(res);
+    expect(body.data.resultId).toBe(resultId);
+    expect(await testDb.select().from(schema.result)).toHaveLength(0);
+  });
+
+  it("cancel on a missing result is 404 not_found", async () => {
+    await seedHierarchy();
+
+    const res = await app.request("/api/v1/inspections/999/cancel", { method: "POST" });
+    expect(res.status).toBe(404);
+    const body = await json(res);
+    expect(body.code).toBe("not_found");
+  });
+
+  it("open-inspections lists open results with clip state for the dialog", async () => {
+    await seedHierarchy();
+    const cviId = await startInspection("CVI");
+    const gviId = await startInspection("GVI");
+
+    // CVI gets a clip row (as MinIO create would), GVI stays bare
+    await testDb.insert(schema.videoClip).values({
+      resultId: cviId,
+      masterVideoId: 1,
+      startOffsetMs: 0,
+      storageStem: "p1/s101/master_1/CVI/clip_1",
+      recordingStatus: "recording",
+    });
+
+    const res = await app.request("/api/v1/sessions/101/open-inspections");
+    expect(res.status).toBe(200);
+    const body = await json(res);
+    expect(body.data).toHaveLength(2);
+    expect(body.data[0]).toMatchObject({
+      resultId: cviId,
+      itemId: 100,
+      inspectionTypeCode: "CVI",
+      clip: { clipId: expect.any(Number), recordingStatus: "recording" },
+    });
+    expect(body.data[1]).toMatchObject({ resultId: gviId, clip: null });
+
+    // stopping one inspection removes it from the open list
+    const stop = await stopInspection(cviId, validPayloads.CVI);
+    expect(stop.status).toBe(200);
+    const after = await json(
+      await app.request("/api/v1/sessions/101/open-inspections"),
+    );
+    expect(after.data).toHaveLength(1);
+    expect(after.data[0].resultId).toBe(gviId);
+  });
+
+  it("open-inspections on a missing session is 404", async () => {
+    const res = await app.request("/api/v1/sessions/999/open-inspections");
+    expect(res.status).toBe(404);
+    expect((await json(res)).code).toBe("not_found");
+  });
+
+  it("open-inspections is empty for a stopped-everything session", async () => {
+    await seedHierarchy();
+    const resultId = await startInspection("GVI");
+    expect((await stopInspection(resultId, validPayloads.GVI)).status).toBe(200);
+
+    const res = await app.request("/api/v1/sessions/101/open-inspections");
+    expect(res.status).toBe(200);
+    expect((await json(res)).data).toEqual([]);
   });
 });
-
-// every request carries the Admin token minted in beforeEach
-const authRequest = (path: string, init: RequestInit = {}) =>
-  app.request(path, {
-    ...init,
-    headers: {
-      ...((init.headers ?? {}) as Record<string, string>),
-      authorization: `Bearer ${resultToken}`,
-    },
-  });

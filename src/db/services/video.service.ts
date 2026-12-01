@@ -1,21 +1,22 @@
 import { db, type DbOrTx } from "../client";
-import type { ClipEventMarker, MasterVideoPlaybackData } from "../../types/api";
-import { mintTimelineThumbnailUrl } from "./result-media.service";
-import { and, asc, count, eq, sql } from "drizzle-orm";
+import type { MasterVideoPlaybackData } from "../../types/api";
+import { mintRecordingThumbnailUrl } from "./result-media.service";
+import { and, asc, count, eq } from "drizzle-orm";
 import {
-  findSessionById,
-  findSessionWithOpenIngestBySessionId,
-  listSessionRecordingRowsByProjectId,
-  listSessionsWithOpenIngest,
-  updateSessionById,
-} from "../repositories/session.repository";
+  createMasterVideoRecord,
+  deleteMasterVideoById,
+  findMasterVideoById,
+  listMasterVideoRecords,
+  listMasterVideoRecordsByProjectId,
+  listMasterVideoRecordsBySessionId,
+  listMasterVideoRecordsByStatuses,
+  updateMasterVideoById,
+} from "../repositories/master-video.repository";
 import {
-  createTimelineThumbnailRecords,
-  deleteTimelineThumbnailRecordsBySessionId,
-  listFirstTimelineThumbnailKeysBySessionIds,
-  listTimelineThumbnailRecordsBySessionId,
+  createMasterVideoTimelineThumbnailRecords,
+  deleteMasterVideoTimelineThumbnailRecordsByMasterVideoId,
+  listMasterVideoTimelineThumbnailRecordsByMasterVideoId,
 } from "../repositories/timeline-thumbnail.repository";
-import { listClipEventMarkerRecordsByClipIds } from "../repositories/clip-event-marker.repository";
 import {
   createVideoClipRecord,
   deleteVideoClipById,
@@ -24,35 +25,46 @@ import {
   listActiveVideoClipRecords,
   listVideoClipPlaybackRowsByResultIds,
   listVideoClipRecords,
-  listVideoClipRecordsBySessionId,
+  listVideoClipRecordsByMasterVideoId,
   listVideoClipRecordsByResultId,
+  listVideoClipRecordsByStatuses,
   updateVideoClipById,
   type VideoClipPlaybackRow,
 } from "../repositories/video-clip.repository";
 import {
-  description,
-  partCode,
+  asset,
+  component,
+  item,
+  masterVideo,
   result,
   resultImage,
   session,
+  sessionItem,
   videoClip,
 } from "../schema";
 import { listResultImageSummariesByResultIds } from "./result-media.service";
-import {
-  listPlayableClipIds,
-  playbackUrl,
-} from "./recording-playback.service";
-import { findPlayableIngestRecord } from "../repositories/recording-ingest.repository";
+
+export type CreateMasterVideoInput = {
+  sessionId: number;
+  // path prefix without bucket/extension; the ingest path inserts, reads the
+  // assigned PK, then sets the stem in the same transaction
+  storageStem?: string | null;
+  startEpoch: number;
+  endEpoch?: number | null;
+  recordingStatus?: RecordingPersistenceStatus;
+};
 
 export type CreateVideoClipInput = {
   resultId: number;
-  sessionId: number;
+  masterVideoId: number;
   startOffsetMs: number;
   endOffsetMs?: number | null;
+  storageStem?: string | null;
+  recordingStatus?: RecordingPersistenceStatus;
 };
 
-export type CreateTimelineThumbnailInput = {
-  sessionId: number;
+export type CreateMasterVideoTimelineThumbnailInput = {
+  masterVideoId: number;
   timestampMs: number;
   width: number;
   height: number;
@@ -64,34 +76,30 @@ export type CreateTimelineThumbnailInput = {
 export type VideoClipPlayback = {
   clipId: number;
   resultId: number;
-  // null once uploaded clips arrive; live playback rows always fill it
-  sessionId: number | null;
-  sessionStartEpoch: number | null;
-  sessionEndEpoch: number | null;
-  masterDurationMs: number | null;
+  masterVideoId: number;
+  storageStem: string | null;
+  recordingStatus: string;
+  masterVideoStartEpoch: number;
+  masterVideoEndEpoch: number | null;
+  masterVideoDurationMs: number | null;
   startOffsetMs: number;
   endOffsetMs: number | null;
   durationMs: number | null;
   startEpochMs: number;
   endEpochMs: number | null;
-  // point markers owned by this clip, in timeline order
-  eventMarkers: ClipEventMarker[];
-  // object key of the clip's card still; null until the still job has run
-  thumbnailKey: string | null;
-  // uploaded clips only: playback type and lifecycle flag
-  contentType: string | null;
-  uploadStatus: "pending" | "ready" | "failed";
 };
 
-export type ProjectSessionRecording = {
+export type ProjectMasterVideo = {
+  masterVideoId: number;
   sessionId: number;
   sessionName: string | null;
-  // per-project ordinal: what a recording card labels itself with
-  sessionDisplayNumber: number;
-  startEpoch: number | null;
+  storageStem: string | null;
+  startEpoch: number;
   endEpoch: number | null;
+  recordingStatus: RecordingPersistenceStatus;
+  fileSize: number | null;
   durationMs: number | null;
-  // presigned card still from the timeline job; null until it has run
+  // presigned card still; null until the master finalizes
   thumbnailUrl: string | null;
 };
 
@@ -105,16 +113,31 @@ type PlaybackEventRow = {
   startOffsetMs: number;
   endOffsetMs: number | null;
   remarks: string | null;
+  storageStem: string | null;
   imageCount: number;
-  thumbnailKey: string | null;
 };
 
-const validateRecordingTimeRange = (
+export const RECORDING_PERSISTENCE_STATUS = {
+  recording: "recording",
+  finalized: "finalized",
+  interrupted: "interrupted",
+  finalizationFailed: "finalization_failed",
+  canceled: "canceled",
+} as const;
+
+export type RecordingPersistenceStatus =
+  (typeof RECORDING_PERSISTENCE_STATUS)[keyof typeof RECORDING_PERSISTENCE_STATUS];
+
+const recordingPersistenceStatuses = new Set<string>(
+  Object.values(RECORDING_PERSISTENCE_STATUS),
+);
+
+const validateMasterVideoTimeRange = (
   startEpoch: number,
   endEpoch?: number | null,
 ) => {
   if (!Number.isInteger(startEpoch) || startEpoch < 0) {
-    throw new Error("Recording startEpoch must be a non-negative integer");
+    throw new Error("Master video startEpoch must be a non-negative integer");
   }
 
   if (endEpoch === undefined || endEpoch === null) {
@@ -122,7 +145,7 @@ const validateRecordingTimeRange = (
   }
 
   if (!Number.isInteger(endEpoch) || endEpoch <= startEpoch) {
-    throw new Error("Recording endEpoch must be greater than startEpoch");
+    throw new Error("Master video endEpoch must be greater than startEpoch");
   }
 };
 
@@ -136,14 +159,86 @@ const normalizeRequiredText = (value: string, fieldName: string) => {
   return trimmedValue;
 };
 
-const getRecordingDurationMs = (
-  row: Pick<typeof session.$inferSelect, "startEpoch" | "endEpoch">,
+const normalizeOptionalText = (
+  value: string | null | undefined,
+  _fieldName?: string,
 ) => {
-  if (row.endEpoch === null || row.startEpoch === null) {
+  if (value === undefined || value === null) {
     return null;
   }
 
-  return (row.endEpoch - row.startEpoch) * 1000;
+  const trimmedValue = value.trim();
+
+  return trimmedValue ? trimmedValue : null;
+};
+
+const normalizeRecordingPersistenceStatus = (
+  value: string,
+  fieldName: string,
+): RecordingPersistenceStatus => {
+  if (!recordingPersistenceStatuses.has(value)) {
+    throw new Error(`${fieldName} is invalid`);
+  }
+
+  return value as RecordingPersistenceStatus;
+};
+
+const normalizeMasterVideoUpdate = (
+  data: Partial<typeof masterVideo.$inferInsert>,
+): Partial<typeof masterVideo.$inferInsert> => {
+  const nextData: Partial<typeof masterVideo.$inferInsert> = {};
+
+  if ("sessionId" in data) {
+    nextData.sessionId = data.sessionId;
+  }
+
+  if ("storageStem" in data) {
+    nextData.storageStem = normalizeOptionalText(
+      data.storageStem,
+      "Master video storage stem",
+    );
+  }
+
+  if ("startEpoch" in data) {
+    nextData.startEpoch = data.startEpoch;
+  }
+
+  if ("endEpoch" in data) {
+    nextData.endEpoch = data.endEpoch;
+  }
+
+  if ("recordingStatus" in data) {
+    if (data.recordingStatus === undefined) {
+      throw new Error("Master video recording status is required");
+    }
+
+    nextData.recordingStatus = normalizeRecordingPersistenceStatus(
+      data.recordingStatus,
+      "Master video recording status",
+    );
+  }
+
+  if ("durationMs" in data) {
+    nextData.durationMs = data.durationMs;
+  }
+
+  if ("fileSize" in data) {
+    nextData.fileSize = data.fileSize;
+  }
+
+  nextData.lastUpdatedAt = new Date();
+
+  return nextData;
+};
+
+const getMasterVideoDurationMs = (
+  video: typeof masterVideo.$inferSelect,
+) => {
+  if (video.endEpoch === null) {
+    return null;
+  }
+
+  return (video.endEpoch - video.startEpoch) * 1000;
 };
 
 const validateVideoClipOffsets = (
@@ -163,11 +258,11 @@ const validateVideoClipOffsets = (
   }
 };
 
-const validateTimelineThumbnail = (
-  data: CreateTimelineThumbnailInput,
+const validateMasterVideoTimelineThumbnail = (
+  data: CreateMasterVideoTimelineThumbnailInput,
 ) => {
-  if (!Number.isInteger(data.sessionId) || data.sessionId < 1) {
-    throw new Error("Session id must be a positive integer");
+  if (!Number.isInteger(data.masterVideoId) || data.masterVideoId < 1) {
+    throw new Error("Master video id must be a positive integer");
   }
 
   if (!Number.isInteger(data.timestampMs) || data.timestampMs < 0) {
@@ -194,166 +289,175 @@ const validateTimelineThumbnail = (
 const validateVideoClipRange = async (
   data: Pick<
     typeof videoClip.$inferInsert,
-    "sessionId" | "startOffsetMs" | "endOffsetMs"
+    "masterVideoId" | "startOffsetMs" | "endOffsetMs"
   >,
   database?: DbOrTx,
 ) => {
   validateVideoClipOffsets(data.startOffsetMs, data.endOffsetMs);
 
-  // only the live ingest path creates clips, so a session is mandatory here
-  if (data.sessionId == null) {
-    throw new Error("Session is required for a live clip");
+  const selectedMasterVideo = await findMasterVideoById(
+    data.masterVideoId,
+    database,
+  );
+
+  if (!selectedMasterVideo) {
+    throw new Error(`Master video ${data.masterVideoId} does not exist`);
   }
 
-  const sessionRow = await findSessionById(data.sessionId, database);
-
-  if (!sessionRow) {
-    throw new Error(`Session ${data.sessionId} does not exist`);
-  }
-
-  const durationMs = getRecordingDurationMs(sessionRow);
+  const masterVideoDurationMs = getMasterVideoDurationMs(selectedMasterVideo);
 
   if (
     data.endOffsetMs !== null &&
     data.endOffsetMs !== undefined &&
-    durationMs !== null &&
-    data.endOffsetMs > durationMs
+    masterVideoDurationMs !== null &&
+    data.endOffsetMs > masterVideoDurationMs
   ) {
-    throw new Error("Video clip endOffsetMs exceeds the session recording duration");
+    throw new Error("Video clip endOffsetMs exceeds master video duration");
   }
 };
 
-// admission stamps the recording start on the session row (the session IS the master)
-export const stampSessionRecordingStart = async (
-  data: { sessionId: number; startEpoch: number },
+export const createMasterVideo = async (
+  data: CreateMasterVideoInput,
   database?: DbOrTx,
 ) => {
-  validateRecordingTimeRange(data.startEpoch);
+  validateMasterVideoTimeRange(data.startEpoch, data.endEpoch);
 
-  return updateSessionById(
-    data.sessionId,
-    { startEpoch: data.startEpoch, recordingUpdatedAt: new Date() },
-    database,
-  );
-};
-
-// the ingest close stamps the end anchor and final duration on the session row
-export const stampSessionRecordingEnd = async (
-  sessionId: number,
-  data: { endEpoch: number; durationMs?: number | null },
-  database?: DbOrTx,
-) => {
-  const sessionRow = await findSessionById(sessionId, database);
-  if (!sessionRow) return null;
-
-  validateRecordingTimeRange(sessionRow.startEpoch ?? 0, data.endEpoch);
-
-  return updateSessionById(
-    sessionId,
+  return createMasterVideoRecord(
     {
-      endEpoch: data.endEpoch,
-      durationMs: data.durationMs ?? null,
-      recordingUpdatedAt: new Date(),
+      sessionId: data.sessionId,
+      storageStem: normalizeOptionalText(
+        data.storageStem,
+        "Master video storage stem",
+      ),
+      startEpoch: data.startEpoch,
+      endEpoch: data.endEpoch ?? null,
+      recordingStatus: data.recordingStatus ?? RECORDING_PERSISTENCE_STATUS.finalized,
+      lastUpdatedAt: new Date(),
     },
     database,
   );
 };
 
-export const listSessionRecordingsByProjectId = async (
+export const listMasterVideos = async (database?: DbOrTx) =>
+  listMasterVideoRecords(database);
+
+export const getMasterVideoById = async (
+  masterVideoId: number,
+  database?: DbOrTx,
+) => findMasterVideoById(masterVideoId, database);
+
+export const listMasterVideosBySessionId = async (
+  sessionId: number,
+  database?: DbOrTx,
+) => listMasterVideoRecordsBySessionId(sessionId, database);
+
+export const listMasterVideosByProjectId = async (
   projectId: number,
   database?: DbOrTx,
-): Promise<ProjectSessionRecording[]> => {
+): Promise<ProjectMasterVideo[]> => {
   if (!Number.isInteger(projectId) || projectId < 1) {
     throw new Error("Project id must be a positive integer");
   }
 
-  const rows = await listSessionRecordingRowsByProjectId(projectId, database);
-  const thumbnailKeys = await listFirstTimelineThumbnailKeysBySessionIds(
-    rows.map((row) => row.sessionId),
-    database,
-  );
+  const rows = await listMasterVideoRecordsByProjectId(projectId, database);
 
   // mint per row: the still is the card face, so the list read carries it
   return Promise.all(
     rows.map(async (row) => ({
       ...row,
-      thumbnailUrl: await mintTimelineThumbnailUrl(
-        thumbnailKeys.get(row.sessionId) ?? null,
+      recordingStatus: normalizeRecordingPersistenceStatus(
+        row.recordingStatus,
+        "Master video recording status",
       ),
+      thumbnailUrl: await mintRecordingThumbnailUrl(row),
     })),
   );
 };
 
-export const getSessionPlaybackData = async (
+export const getMasterVideoPlaybackData = async (
   projectId: number,
-  sessionId: number,
+  masterVideoId: number,
   database?: DbOrTx,
 ): Promise<MasterVideoPlaybackData | null> => {
   if (!Number.isInteger(projectId) || projectId < 1) {
     throw new Error("Project id must be a positive integer");
   }
 
-  if (!Number.isInteger(sessionId) || sessionId < 1) {
-    throw new Error("Session id must be a positive integer");
+  if (!Number.isInteger(masterVideoId) || masterVideoId < 1) {
+    throw new Error("Master video id must be a positive integer");
   }
 
-  const selectedSession = await (database ?? db)
+  const selectedMasterVideo = await (database ?? db)
     .select({
-      sessionId: session.sessionId,
+      masterVideoId: masterVideo.masterVideoId,
+      sessionId: masterVideo.sessionId,
       sessionName: session.name,
-      sessionDisplayNumber: session.displayNumber,
-      startEpoch: session.startEpoch,
-      endEpoch: session.endEpoch,
-      durationMs: session.durationMs,
+      storageStem: masterVideo.storageStem,
+      startEpoch: masterVideo.startEpoch,
+      endEpoch: masterVideo.endEpoch,
+      durationMs: masterVideo.durationMs,
+      recordingStatus: masterVideo.recordingStatus,
     })
-    .from(session)
+    .from(masterVideo)
+    .innerJoin(session, eq(session.sessionId, masterVideo.sessionId))
     .where(
       and(
-        eq(session.sessionId, sessionId),
+        eq(masterVideo.masterVideoId, masterVideoId),
         eq(session.projectId, projectId),
       ),
     )
     .limit(1).then((rows) => rows[0] ?? null);
 
-  if (!selectedSession) {
+  if (!selectedMasterVideo) {
     return null;
   }
 
-  // no recording-status gate: the bundle is a read, and playability comes from
-  // the stored segments.
+  const normalizedRecordingStatus = normalizeRecordingPersistenceStatus(
+    selectedMasterVideo.recordingStatus,
+    "Master video recording status",
+  );
+  const sessionMasterVideos = await listMasterVideoRecordsBySessionId(
+    selectedMasterVideo.sessionId,
+    database,
+  );
+
+  if (normalizedRecordingStatus !== RECORDING_PERSISTENCE_STATUS.finalized) {
+    throw new Error("Only finalized master videos can be opened for playback");
+  }
 
   const eventRows = await (database ?? db)
     .select({
       clipId: videoClip.clipId,
       resultId: result.resultId,
       inspectionTypeCode: result.inspectionTypeCode,
-      // the target: the description label names it, the part code is the
-      // sub-label when the target is a code
-      itemLabel: sql<string>`coalesce(${description.label}, ${partCode.code}, '')`,
-      assetName: sql<string>`coalesce(${description.label}, ${partCode.code}, '')`,
-      componentName: sql<string>`coalesce(${partCode.code}, '')`,
+      itemLabel: item.itemLabel,
+      assetName: asset.name,
+      componentName: component.name,
       startOffsetMs: videoClip.startOffsetMs,
       endOffsetMs: videoClip.endOffsetMs,
       remarks: result.remarks,
+      storageStem: videoClip.storageStem,
       imageCount: count(resultImage.imageId),
-      thumbnailKey: videoClip.thumbnailKey,
     })
     .from(videoClip)
     .innerJoin(result, eq(result.resultId, videoClip.resultId))
-    .leftJoin(description, eq(description.descriptionId, result.descriptionId))
-    .leftJoin(partCode, eq(partCode.partCodeId, result.partCodeId))
+    .innerJoin(sessionItem, eq(sessionItem.sessionItemId, result.sessionItemId))
+    .innerJoin(item, eq(item.itemId, sessionItem.itemId))
+    .innerJoin(component, eq(component.componentId, item.componentId))
+    .innerJoin(asset, eq(asset.assetId, component.assetId))
     .leftJoin(resultImage, eq(resultImage.resultId, result.resultId))
-    .where(eq(videoClip.sessionId, sessionId))
+    .where(eq(videoClip.masterVideoId, masterVideoId))
     .groupBy(
       videoClip.clipId,
       result.resultId,
       result.inspectionTypeCode,
-      description.label,
-      partCode.code,
+      item.itemLabel,
+      asset.name,
+      component.name,
       videoClip.startOffsetMs,
       videoClip.endOffsetMs,
       result.remarks,
-      videoClip.thumbnailKey,
+      videoClip.storageStem,
     )
     .orderBy(asc(videoClip.startOffsetMs), asc(videoClip.clipId));
 
@@ -365,93 +469,88 @@ export const getSessionPlaybackData = async (
   const imagesByResultId =
     await listResultImageSummariesByResultIds(eventResultIds, database);
 
-  const timelineThumbnails = await listTimelineThumbnailRecordsBySessionId(
-    sessionId,
-    database,
-  );
-
-  // The ingest is the status: open means the capture is still running, and its
-  // duration is the only number that grows before close.
-  const playableIngest = await findPlayableIngestRecord(
-    { kind: "master", id: sessionId },
-    database,
-  );
-
-  // Batched: one pair of queries for every clip in the events.
-  const playableClipIds = await listPlayableClipIds(
-    (eventRows as PlaybackEventRow[]).map((row) => row.clipId),
-    database,
-  );
+  const timelineThumbnails =
+    await listMasterVideoTimelineThumbnailRecordsByMasterVideoId(
+      masterVideoId,
+      database,
+    );
 
   return {
-    ...selectedSession,
-    durationMs: selectedSession.durationMs ?? playableIngest?.durationMs ?? null,
-    recordingStatus: playableIngest?.closedAt === null ? "recording" : "finalized",
-    // presigned per read: the strip renders these directly
-    thumbnails: await Promise.all(
-      timelineThumbnails.map(async (thumbnail) => ({
-        thumbnailId: thumbnail.thumbnailId,
-        sessionId: thumbnail.sessionId,
-        timestampMs: thumbnail.timestampMs,
-        storageStem: thumbnail.storageStem,
-        width: thumbnail.width,
-        height: thumbnail.height,
-        sizeBytes: thumbnail.sizeBytes,
-        url: await mintTimelineThumbnailUrl(thumbnail.storageStem),
+    ...selectedMasterVideo,
+    recordingStatus: normalizedRecordingStatus,
+    sessionRecordings: [...sessionMasterVideos]
+      // copy first: sort mutates in place
+      .sort((firstSource, secondSource) =>
+        firstSource.startEpoch === secondSource.startEpoch
+          ? firstSource.masterVideoId - secondSource.masterVideoId
+          : firstSource.startEpoch - secondSource.startEpoch
+      )
+      .map((sourceVideo) => ({
+        masterVideoId: sourceVideo.masterVideoId,
+        storageStem: sourceVideo.storageStem,
+        recordingStatus: normalizeRecordingPersistenceStatus(
+          sourceVideo.recordingStatus,
+          "Master video recording status",
+        ),
       })),
-    ),
-    events: await Promise.all(
-      (eventRows as PlaybackEventRow[]).map(async (eventRow) => ({
-        eventId: `clip-${eventRow.clipId}`,
-        resultId: eventRow.resultId,
-        clipId: eventRow.clipId,
-        inspectionTypeCode: eventRow.inspectionTypeCode,
-        itemLabel: eventRow.itemLabel,
-        assetName: eventRow.assetName,
-        componentName: eventRow.componentName,
-        startOffsetMs: eventRow.startOffsetMs,
-        endOffsetMs: eventRow.endOffsetMs,
-        remarks: eventRow.remarks,
-        images: imagesByResultId.get(eventRow.resultId) ?? [],
-        imageCount: eventRow.imageCount,
-        videoUrl: playableClipIds.has(eventRow.clipId)
-          ? playbackUrl({ kind: "clip", id: eventRow.clipId })
-          : null,
-        // the clip's own still once its job has run; null until then
-        thumbnailUrl: await mintTimelineThumbnailUrl(eventRow.thumbnailKey),
-      })),
-    ),
+    thumbnails: timelineThumbnails.map((thumbnail) => ({
+      thumbnailId: thumbnail.thumbnailId,
+      masterVideoId: thumbnail.masterVideoId,
+      timestampMs: thumbnail.timestampMs,
+      storageStem: thumbnail.storageStem,
+      width: thumbnail.width,
+      height: thumbnail.height,
+      sizeBytes: thumbnail.sizeBytes,
+    })),
+    events: (eventRows as PlaybackEventRow[]).map((eventRow) => ({
+      eventId: `clip-${eventRow.clipId}`,
+      resultId: eventRow.resultId,
+      clipId: eventRow.clipId,
+      inspectionTypeCode: eventRow.inspectionTypeCode,
+      itemLabel: eventRow.itemLabel,
+      assetName: eventRow.assetName,
+      componentName: eventRow.componentName,
+      startOffsetMs: eventRow.startOffsetMs,
+      endOffsetMs: eventRow.endOffsetMs,
+      remarks: eventRow.remarks,
+      storageStem: eventRow.storageStem,
+      images: imagesByResultId.get(eventRow.resultId) ?? [],
+      imageCount: eventRow.imageCount,
+    })),
   };
 };
 
-export const replaceSessionTimelineThumbnails = async (
-  sessionId: number,
-  thumbnails: CreateTimelineThumbnailInput[],
+export const replaceMasterVideoTimelineThumbnails = async (
+  masterVideoId: number,
+  thumbnails: CreateMasterVideoTimelineThumbnailInput[],
   database?: DbOrTx,
 ) => {
-  if (!Number.isInteger(sessionId) || sessionId < 1) {
-    throw new Error("Session id must be a positive integer");
+  if (!Number.isInteger(masterVideoId) || masterVideoId < 1) {
+    throw new Error("Master video id must be a positive integer");
   }
 
-  const sessionRow = await findSessionById(sessionId, database);
+  const selectedMasterVideo = await findMasterVideoById(masterVideoId, database);
 
-  if (!sessionRow) {
-    throw new Error(`Session ${sessionId} does not exist`);
+  if (!selectedMasterVideo) {
+    throw new Error(`Master video ${masterVideoId} does not exist`);
   }
 
-  thumbnails.forEach(validateTimelineThumbnail);
+  thumbnails.forEach(validateMasterVideoTimelineThumbnail);
 
-  if (thumbnails.some((thumbnail) => thumbnail.sessionId !== sessionId)) {
-    throw new Error("Thumbnail sessionId must match the target session");
+  if (thumbnails.some((thumbnail) => thumbnail.masterVideoId !== masterVideoId)) {
+    throw new Error("Thumbnail masterVideoId must match target master video");
   }
 
   // flow: delete old thumbnails > insert new set, one tx
   const run = async (tx: DbOrTx) => {
-    await deleteTimelineThumbnailRecordsBySessionId(sessionId, tx);
+    await deleteMasterVideoTimelineThumbnailRecordsByMasterVideoId(
+      masterVideoId,
+      tx,
+    );
 
-    return createTimelineThumbnailRecords(
+    return createMasterVideoTimelineThumbnailRecords(
       thumbnails.map((thumbnail) => ({
-        sessionId,
+        masterVideoId,
         timestampMs: thumbnail.timestampMs,
         width: thumbnail.width,
         height: thumbnail.height,
@@ -468,6 +567,34 @@ export const replaceSessionTimelineThumbnails = async (
   return database ? run(database) : db.transaction(run);
 };
 
+export const updateMasterVideo = async (
+  masterVideoId: number,
+  data: Partial<typeof masterVideo.$inferInsert>,
+  database?: DbOrTx,
+) => {
+  const existingMasterVideo = await findMasterVideoById(masterVideoId, database);
+
+  if (!existingMasterVideo) {
+    return null;
+  }
+
+  validateMasterVideoTimeRange(
+    data.startEpoch ?? existingMasterVideo.startEpoch,
+    data.endEpoch === undefined ? existingMasterVideo.endEpoch : data.endEpoch,
+  );
+
+  return updateMasterVideoById(
+    masterVideoId,
+    normalizeMasterVideoUpdate(data),
+    database,
+  );
+};
+
+export const deleteMasterVideo = async (
+  masterVideoId: number,
+  database?: DbOrTx,
+) => deleteMasterVideoById(masterVideoId, database);
+
 export const createVideoClip = async (
   data: CreateVideoClipInput,
   database?: DbOrTx,
@@ -477,25 +604,56 @@ export const createVideoClip = async (
   return createVideoClipRecord(
     {
       resultId: data.resultId,
-      sessionId: data.sessionId,
+      masterVideoId: data.masterVideoId,
       startOffsetMs: data.startOffsetMs,
       endOffsetMs: data.endOffsetMs ?? null,
+      storageStem: normalizeOptionalText(
+        data.storageStem,
+        "Video clip storage stem",
+      ),
+      recordingStatus:
+        data.recordingStatus ?? RECORDING_PERSISTENCE_STATUS.finalized,
       lastUpdatedAt: new Date(),
     },
     database,
   );
 };
 
-// open ingests are the whole signal: a session is unfinished while its master
-// ingest row has not closed. The idle sweep closes them, so this drains alone.
-export const listUnfinishedSessions = async (database?: DbOrTx) =>
-  listSessionsWithOpenIngest(database);
+export const listUnfinishedMasterVideos = async (database?: DbOrTx) =>
+  listMasterVideoRecordsByStatuses(
+    [
+      RECORDING_PERSISTENCE_STATUS.recording,
+      RECORDING_PERSISTENCE_STATUS.finalizationFailed,
+    ],
+    database,
+  );
 
-// the master a session is capturing now; null when nothing is open
-export const findRecordingMasterBySessionId = async (
-  sessionId: number,
+export const markMasterVideoFinalized = async (
+  masterVideoId: number,
+  data: {
+    durationMs: number;
+    // Null since the local master file was removed (TS segments are the master).
+    fileSize: number | null;
+    endEpoch: number;
+  },
   database?: DbOrTx,
-) => findSessionWithOpenIngestBySessionId(sessionId, database);
+) =>
+  updateMasterVideo(masterVideoId, {
+    endEpoch: data.endEpoch,
+    recordingStatus: RECORDING_PERSISTENCE_STATUS.finalized,
+    durationMs: data.durationMs,
+    fileSize: data.fileSize,
+  }, database);
+
+// status carries the fact; the log carries the reason
+export const markMasterVideoFinalizationFailed = async (
+  masterVideoId: number,
+  _error: string,
+  database?: DbOrTx,
+) =>
+  updateMasterVideo(masterVideoId, {
+    recordingStatus: RECORDING_PERSISTENCE_STATUS.finalizationFailed,
+  }, database);
 
 export const listVideoClips = async (database?: DbOrTx) =>
   listVideoClipRecords(database);
@@ -508,10 +666,7 @@ export const listVideoClipsByResultId = async (
   database?: DbOrTx,
 ) => listVideoClipRecordsByResultId(resultId, database);
 
-const toVideoClipPlayback = (
-  playbackRow: VideoClipPlaybackRow,
-  eventMarkers: ClipEventMarker[],
-): VideoClipPlayback => {
+const toVideoClipPlayback = (playbackRow: VideoClipPlaybackRow): VideoClipPlayback => {
   const durationMs =
     playbackRow.endOffsetMs === null
       ? null
@@ -519,17 +674,16 @@ const toVideoClipPlayback = (
 
   return {
     ...playbackRow,
-    eventMarkers,
-    masterDurationMs:
-      playbackRow.sessionEndEpoch === null || playbackRow.sessionStartEpoch === null
+    masterVideoDurationMs:
+      playbackRow.masterVideoEndEpoch === null
         ? null
-        : (playbackRow.sessionEndEpoch - playbackRow.sessionStartEpoch) * 1000,
+        : (playbackRow.masterVideoEndEpoch - playbackRow.masterVideoStartEpoch) * 1000,
     durationMs,
-    startEpochMs: (playbackRow.sessionStartEpoch ?? 0) * 1000 + playbackRow.startOffsetMs,
+    startEpochMs: (playbackRow.masterVideoStartEpoch ?? 0) * 1000 + playbackRow.startOffsetMs,
     endEpochMs:
       playbackRow.endOffsetMs === null
         ? null
-        : (playbackRow.sessionStartEpoch ?? 0) * 1000 + playbackRow.endOffsetMs,
+        : (playbackRow.masterVideoStartEpoch ?? 0) * 1000 + playbackRow.endOffsetMs,
   };
 };
 
@@ -551,50 +705,52 @@ export const listVideoClipPlaybackByResultIds = async (
     resultIds,
     database,
   );
-  const markerRows = await listClipEventMarkerRecordsByClipIds(
-    playbackRows.map((row) => row.clipId),
-    database,
-  );
-
-  const markersByClipId = new Map<number, ClipEventMarker[]>();
-  for (const marker of markerRows) {
-    const bucket = markersByClipId.get(marker.clipId) ?? [];
-    bucket.push(marker);
-    markersByClipId.set(marker.clipId, bucket);
-  }
 
   for (const playbackRow of playbackRows) {
     const bucket = clipsByResultId.get(playbackRow.resultId) ?? [];
-    bucket.push(
-      toVideoClipPlayback(
-        playbackRow,
-        markersByClipId.get(playbackRow.clipId) ?? [],
-      ),
-    );
+    bucket.push(toVideoClipPlayback(playbackRow));
     clipsByResultId.set(playbackRow.resultId, bucket);
   }
 
   return clipsByResultId;
 };
 
-export const listVideoClipsBySessionId = async (
-  sessionId: number,
+export const listVideoClipsByMasterVideoId = async (
+  masterVideoId: number,
   database?: DbOrTx,
-) => listVideoClipRecordsBySessionId(sessionId, database);
+) => listVideoClipRecordsByMasterVideoId(masterVideoId, database);
 
 export const getVideoClipPlaybackById = async (
   clipId: number,
   database?: DbOrTx,
 ): Promise<VideoClipPlayback | null> => {
   const playbackRow = await findVideoClipPlaybackRowById(clipId, database);
+
   if (!playbackRow) {
     return null;
   }
-  const eventMarkers = await listClipEventMarkerRecordsByClipIds(
-    [clipId],
-    database,
-  );
-  return toVideoClipPlayback(playbackRow, eventMarkers);
+
+  const durationMs =
+    playbackRow.endOffsetMs === null
+      ? null
+      : playbackRow.endOffsetMs - playbackRow.startOffsetMs;
+
+  return {
+    ...playbackRow,
+    masterVideoDurationMs:
+      playbackRow.masterVideoEndEpoch === null
+        ? null
+        : (playbackRow.masterVideoEndEpoch -
+            playbackRow.masterVideoStartEpoch) *
+          1000,
+    durationMs,
+    startEpochMs:
+      playbackRow.masterVideoStartEpoch * 1000 + playbackRow.startOffsetMs,
+    endEpochMs:
+      playbackRow.endOffsetMs === null
+        ? null
+        : playbackRow.masterVideoStartEpoch * 1000 + playbackRow.endOffsetMs,
+  };
 };
 
 export const updateVideoClip = async (
@@ -610,7 +766,7 @@ export const updateVideoClip = async (
 
   await validateVideoClipRange(
     {
-      sessionId: data.sessionId ?? existingVideoClip.sessionId,
+      masterVideoId: data.masterVideoId ?? existingVideoClip.masterVideoId,
       startOffsetMs: data.startOffsetMs ?? existingVideoClip.startOffsetMs,
       endOffsetMs:
         data.endOffsetMs === undefined
@@ -624,14 +780,51 @@ export const updateVideoClip = async (
     clipId,
     {
       ...data,
+      storageStem:
+        "storageStem" in data
+          ? normalizeOptionalText(data.storageStem, "Video clip storage stem")
+          : undefined,
+      recordingStatus:
+        "recordingStatus" in data && data.recordingStatus !== undefined
+          ? normalizeRecordingPersistenceStatus(
+              data.recordingStatus,
+              "Video clip recording status",
+            )
+          : undefined,
       lastUpdatedAt: new Date(),
     },
     database,
   );
 };
 
-// open clips only: the ingest close stamps endOffsetMs, which is the whole
-// close signal in the direct protocol.
+// status carries the fact; the log carries the reason
+export const markVideoClipFinalizationFailed = async (
+  clipId: number,
+  _error: string,
+  database?: DbOrTx,
+) =>
+  updateVideoClip(clipId, {
+    recordingStatus: RECORDING_PERSISTENCE_STATUS.finalizationFailed,
+  }, database);
+
+export const markVideoClipFinalized = async (
+  clipId: number,
+  data: {
+    // Null since TS segments became the clip master (no local file to stat).
+    fileSize: number | null;
+    // ingest clips span 0..duration; absent leaves app-managed offsets alone
+    endOffsetMs?: number;
+  },
+  database?: DbOrTx,
+) =>
+  updateVideoClip(clipId, {
+    recordingStatus: RECORDING_PERSISTENCE_STATUS.finalized,
+    ...(data.endOffsetMs !== undefined ? { endOffsetMs: data.endOffsetMs } : {}),
+    fileSize: data.fileSize,
+  }, database);
+
+// active inspections: open clips (endOffsetMs null); status is unreliable
+// because created clips default to 'finalized' until the recorder flips it
 export const listActiveVideoClips = async (database?: DbOrTx) =>
   listActiveVideoClipRecords(database);
 
