@@ -4,12 +4,17 @@ import { minio } from "./clients";
 // Mint a signed GET URL — playback/download links handed straight to the app
 // (spec D10: long-lived by design on a local server). Same mechanism as the
 // app's minio-mint-service, GET side only — segments are POSTed to us, never minted.
+// Deterministic: the signing date floors to half-TTL windows, so every mint
+// inside one window is byte-identical and the browser cache can hit; the
+// remaining validity stays between ttl/2 and ttl.
 export function mintGetUrl(
   bucket: string,
   key: string,
   ttlSeconds = env.PRESIGN_GET_TTL_SECONDS,
 ): Promise<string> {
-  return minio.presignedUrl("GET", bucket, key, ttlSeconds);
+  const windowMs = ttlSeconds * 500;
+  const requestDate = new Date(Math.floor(Date.now() / windowMs) * windowMs);
+  return minio.presignedUrl("GET", bucket, key, ttlSeconds, undefined, requestDate);
 }
 
 // A download link that names the file the browser saves. The TTL never outlives
