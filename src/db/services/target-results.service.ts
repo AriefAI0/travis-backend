@@ -124,6 +124,8 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
                     eventMarkers: clipPlayback.eventMarkers,
                     contentType: clipPlayback.contentType,
                     uploadStatus: clipPlayback.uploadStatus,
+                    sourceKind: clipPlayback.sourceKind,
+                    browserPlayable: clipPlayback.browserPlayable,
                     videoUrl: await clipPlaybackUrl(clipPlayback, playableClipIds),
                     thumbnailUrl: await mintTimelineThumbnailUrl(clipPlayback.thumbnailKey),
                   })),

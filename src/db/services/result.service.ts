@@ -1464,6 +1464,10 @@ export const getResultEvidence = async (
       startEpochMs: clipPlayback.startEpochMs,
       endEpochMs: clipPlayback.endEpochMs,
       eventMarkers: clipPlayback.eventMarkers,
+      contentType: clipPlayback.contentType,
+      uploadStatus: clipPlayback.uploadStatus,
+      sourceKind: clipPlayback.sourceKind,
+      browserPlayable: clipPlayback.browserPlayable,
       videoUrl: await clipPlaybackUrl(clipPlayback, playableClipIds),
       // the clip's own still once its job has run, else the card falls back
       thumbnailUrl: await mintTimelineThumbnailUrl(clipPlayback.thumbnailKey),

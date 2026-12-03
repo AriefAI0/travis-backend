@@ -83,6 +83,9 @@ export type VideoClipPlayback = {
   uploadStatus: "pending" | "ready" | "failed";
   // uploaded clips only: object stem, the whole source for native playback
   storageStem: string | null;
+  sourceKind: "live" | "uploaded";
+  // uploads only, from ffprobe at finalize; false means "download to play"
+  browserPlayable: boolean | null;
 };
 
 export type ProjectSessionRecording = {

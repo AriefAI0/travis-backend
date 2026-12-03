@@ -175,6 +175,8 @@ describe("target results batch route", () => {
     const readyClip = clips.find((clip: { clipId: number }) => clip.clipId === ready!.clipId);
     expect(readyClip.videoUrl).toContain(`clip-${ready!.clipId}.mp4`);
     expect(readyClip.videoUrl).toContain("X-Amz-Signature");
+    // the drawer needs both to pick the native player over HLS
+    expect(readyClip).toMatchObject({ sourceKind: "uploaded", uploadStatus: "ready" });
 
     // a pending upload has no object to serve yet, so it offers no player
     const pendingClip = clips.find((clip: { clipId: number }) => clip.clipId === pending!.clipId);

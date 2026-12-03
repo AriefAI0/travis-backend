@@ -517,6 +517,12 @@ export type ClipEventMarker = ClipEventMarkerInput & {
 export type ItemResultSidebarClip = {
   clipId: number;
   resultId: number;
+  // live clips stream as HLS, uploaded clips play from their own object
+  sourceKind: "live" | "uploaded";
+  contentType: string | null;
+  uploadStatus: "pending" | "ready" | "failed";
+  // uploads only, from ffprobe at finalize; false means "download to play"
+  browserPlayable: boolean | null;
   // relative HLS path with a clip-scoped token; null until segment zero is stored
   videoUrl: string | null;
   // no clip still producer yet; the card falls back to the result's first image
