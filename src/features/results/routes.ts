@@ -346,6 +346,20 @@ export const resultRoutes = (database?: DbOrTx) => {
     );
   });
 
+  // Save link for a finished upload: presigned GET that names the original
+  // file. Lives outside the draft-only admin surface so viewers can save.
+  routes.get("/api/v1/clips/:clipId/download", requireCan("read", "Recording"), async (c) => {
+    const clipId = parseId(c, "clipId");
+    const clip = await getUploadedClipPlayUrl(clipId, callerOf(c), database, { download: true });
+
+    return ok(c, {
+      url: clip.url,
+      fileName: clip.originalFileName,
+      contentType: clip.contentType,
+      fileSizeBytes: clip.fileSizeBytes,
+    });
+  });
+
   // One more clip on an open draft: stub row + upload ticket.
   routes.post("/api/v1/results/:resultId/clips", guard, async (c) => {
     const resultId = parseId(c, "resultId");

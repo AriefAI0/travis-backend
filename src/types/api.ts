@@ -514,6 +514,14 @@ export type ClipEventMarker = ClipEventMarkerInput & {
   markerId: number;
 };
 
+export type UploadedClipDownload = {
+  url: string;
+  // original upload name, so the browser saves the file the user picked
+  fileName: string;
+  contentType: string | null;
+  fileSizeBytes: number | null;
+};
+
 export type ItemResultSidebarClip = {
   clipId: number;
   resultId: number;
