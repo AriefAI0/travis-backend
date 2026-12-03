@@ -1,4 +1,4 @@
-import { pgTable, pgEnum, text, numeric, integer, serial, bigint, boolean, doublePrecision, timestamp, uuid, date, primaryKey, index, unique, uniqueIndex, check, jsonb,} from "drizzle-orm/pg-core";
+import { pgTable, pgEnum, foreignKey, text, numeric, integer, serial, bigint, boolean, doublePrecision, timestamp, uuid, date, primaryKey, index, unique, uniqueIndex, check, jsonb,} from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 /* =================== ENUMERATIONS =================== */
@@ -1687,5 +1687,128 @@ export const clipExportJob = pgTable(
   },
   (table) => ({
     idxClipExportJobStatus: index("idx_clip_export_job_status").on(table.status),
+  })
+);
+
+/* =========================================================
+   PIPELINE EVENT LOG — session > clip > event
+   New shape for PIPELINE inspection: one long video per shift and a
+   timestamp/KP event log. Old result_pipeline stays untouched.
+   ========================================================= */
+
+// One Excel sheet imported from the event log workbook.
+export const pipelineSession = pgTable(
+  "pipeline_session",
+  {
+    sessionId: integer("pipeline_session_id").primaryKey().generatedByDefaultAsIdentity(),
+
+    resultId: integer("result_id")
+      .notNull()
+      .references(() => result.resultId, { onDelete: "cascade" }),
+
+    // sheet name, e.g. V001R
+    sheetName: text("sheet_name").notNull(),
+    // 'DS' | 'NS', parsed from the title row; null when it does not parse
+    direction: text("direction"),
+    // 'asc' | 'desc' — descending sheets keep their row order
+    kpDirection: text("kp_direction").notNull().default("asc"),
+    kpStart: numeric("kp_start", { precision: 12, scale: 3 }),
+    kpEnd: numeric("kp_end", { precision: 12, scale: 3 }),
+    sessionDate: timestamp("session_date", { withTimezone: true, mode: "date" }),
+    sourceFileName: text("source_file_name"),
+
+    ...createdAt,
+    ...updatedAt,
+  },
+  (table) => ({
+    // one sheet imports once per result
+    uqPipelineSessionSheet: unique("pipeline_session_result_sheet_unique").on(
+      table.resultId,
+      table.sheetName
+    ),
+    idxPipelineSessionResult: index("idx_pipeline_session_result").on(table.resultId),
+  })
+);
+
+// One uploaded video file inside a session. A session may hold several.
+export const pipelineClip = pgTable(
+  "pipeline_clip",
+  {
+    clipId: integer("pipeline_clip_id").primaryKey().generatedByDefaultAsIdentity(),
+
+    sessionId: integer("pipeline_session_id")
+      .notNull()
+      .references(() => pipelineSession.sessionId, { onDelete: "cascade" }),
+
+    // 1-based order inside the session
+    sequence: integer("sequence").notNull(),
+
+    originalFileName: text("original_file_name"),
+    kpStart: numeric("kp_start", { precision: 12, scale: 3 }),
+    kpEnd: numeric("kp_end", { precision: 12, scale: 3 }),
+    // set by ffprobe at finalize
+    durationMs: integer("duration_ms"),
+
+    storageStem: text("storage_stem"),
+    contentType: text("content_type"),
+    fileSizeBytes: bigint("file_size_bytes", { mode: "number" }),
+    browserPlayable: boolean("browser_playable"),
+    uploadStatus: videoClipUploadStatus("upload_status").notNull().default("pending"),
+    multipartUploadId: text("multipart_upload_id"),
+
+    ...createdAt,
+    ...updatedAt,
+  },
+  (table) => ({
+    uqPipelineClipSequence: unique("pipeline_clip_session_sequence_unique").on(
+      table.sessionId,
+      table.sequence
+    ),
+    idxPipelineClipSession: index("idx_pipeline_clip_session").on(table.sessionId),
+  })
+);
+
+// One log row: event type, KP, time, position, task code, CP reading.
+export const pipelineEvent = pgTable(
+  "pipeline_event",
+  {
+    eventId: integer("pipeline_event_id").primaryKey().generatedByDefaultAsIdentity(),
+
+    sessionId: integer("pipeline_session_id")
+      .notNull()
+      .references(() => pipelineSession.sessionId, { onDelete: "cascade" }),
+
+    // data-row order, 0-based; never sorted
+    rowIndex: integer("row_index").notNull(),
+    // free string, no enum: logs carry 20+ types incl. free-text remarks
+    eventType: text("event_type").notNull(),
+    eventAt: timestamp("event_at", { withTimezone: true, mode: "date" }),
+    kp: numeric("kp", { precision: 12, scale: 3 }),
+    easting: numeric("easting", { precision: 12, scale: 3 }),
+    northing: numeric("northing", { precision: 12, scale: 3 }),
+    comment: text("comment").notNull().default(""),
+    taskCode: text("task_code"),
+    cpMv: integer("cp_mv"),
+
+    // span/bend pairs: both rows point at the start row
+    pairId: integer("pair_id"),
+
+    ...createdAt,
+    ...updatedAt,
+  },
+  (table) => ({
+    idxPipelineEventRow: index("idx_pipeline_event_session_row").on(
+      table.sessionId,
+      table.rowIndex
+    ),
+    idxPipelineEventType: index("idx_pipeline_event_session_type").on(
+      table.sessionId,
+      table.eventType
+    ),
+    fkPipelineEventPair: foreignKey({
+      columns: [table.pairId],
+      foreignColumns: [table.eventId],
+      name: "pipeline_event_pair_fk",
+    }).onDelete("set null"),
   })
 );

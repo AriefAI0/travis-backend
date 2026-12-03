@@ -1866,3 +1866,64 @@ export const auditQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+/* =========================================================
+   pipeline (Eventor workbook import + event log)
+   ========================================================= */
+
+// Import names its target instead of a result id: the pipeline result is
+// created on first import and reused after that.
+export const pipelineTargetSchema = z
+  .object({
+    descriptionId: z.coerce.number().int().positive().optional(),
+    partCodeId: z.coerce.number().int().positive().optional(),
+  })
+  .strict();
+
+// One event row. eventType is free text on purpose: the workbook carries
+// types no enum can hold ("CUSTOM REMARKS", chapters, bare remarks).
+export const pipelineEventInputSchema = z
+  .object({
+    eventType: z.string().trim().min(1).max(120),
+    eventAt: z.coerce.date().nullish(),
+    kp: z.coerce.number().nullish(),
+    easting: z.coerce.number().nullish(),
+    northing: z.coerce.number().nullish(),
+    comment: z.string().trim().max(2000).optional(),
+    taskCode: z.string().trim().max(60).nullish(),
+    cpMv: z.coerce.number().int().nullish(),
+    pairId: z.number().int().positive().nullish(),
+  })
+  .strict();
+
+export const pipelineEventPatchSchema = pipelineEventInputSchema.partial().strict();
+
+// A clip registers its size up front so the ticket can pick PUT vs multipart.
+export const pipelineClipCreateSchema = z
+  .object({
+    fileName: z.string().trim().min(1).max(300),
+    contentType: z.enum(["video/mp4", "video/x-matroska", "video/quicktime", "video/webm"]),
+    fileSizeBytes: z.number().int().positive(),
+    kpStart: z.number().nullish(),
+    kpEnd: z.number().nullish(),
+  })
+  .strict();
+
+export const pipelineFinalizeClipSchema = z
+  .object({
+    parts: z
+      .array(
+        z.object({
+          partNumber: z.number().int().min(1).max(10000),
+          etag: z.string().min(1).max(200),
+        }),
+      )
+      .max(10000),
+  })
+  .strict();
+
+export const pipelineClipPartsSchema = z
+  .object({
+    partNumbers: z.array(z.number().int().min(1).max(10000)).min(1).max(50),
+  })
+  .strict();
