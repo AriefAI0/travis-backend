@@ -742,6 +742,16 @@ export type ResultEvidence = {
 };
 
 // Durable MKV export state for one clip.
+// Poll view of one export job, keyed by jobId so the client never guesses.
+export type ClipExportJobStatus = {
+  jobId: number;
+  clipId: number;
+  status: "queued" | "running" | "done" | "failed";
+  // percent: the merge reports none, so only a finished job knows 100
+  progress: number;
+  error: string | null;
+};
+
 export type ClipExportState = {
   clipId: number;
   state: "processing" | "ready" | "failed";
