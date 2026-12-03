@@ -17,7 +17,7 @@ import {
   validateInspectionCustomValues,
 } from "./inspection-form.service";
 import { listResultImageSummariesByResultIds, mintTimelineThumbnailUrl } from "./result-media.service";
-import { listPlayableClipIds, playbackUrl } from "./recording-playback.service";
+import { clipPlaybackUrl, listPlayableClipIds } from "./recording-playback.service";
 import { listSessionsByIds } from "./session.service";
 import { listVideoClipPlaybackByResultIds } from "./video.service";
 import {
@@ -1464,9 +1464,7 @@ export const getResultEvidence = async (
       startEpochMs: clipPlayback.startEpochMs,
       endEpochMs: clipPlayback.endEpochMs,
       eventMarkers: clipPlayback.eventMarkers,
-      videoUrl: playableClipIds.has(clipPlayback.clipId)
-        ? playbackUrl({ kind: "clip", id: clipPlayback.clipId })
-        : null,
+      videoUrl: await clipPlaybackUrl(clipPlayback, playableClipIds),
       // the clip's own still once its job has run, else the card falls back
       thumbnailUrl: await mintTimelineThumbnailUrl(clipPlayback.thumbnailKey),
     })),

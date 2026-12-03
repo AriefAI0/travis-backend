@@ -81,6 +81,8 @@ export type VideoClipPlayback = {
   // uploaded clips only: playback type and lifecycle flag
   contentType: string | null;
   uploadStatus: "pending" | "ready" | "failed";
+  // uploaded clips only: object stem, the whole source for native playback
+  storageStem: string | null;
 };
 
 export type ProjectSessionRecording = {

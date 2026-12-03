@@ -352,6 +352,7 @@ describe("video.service", () => {
       eventMarkers: [],
       contentType: null,
       uploadStatus: "ready",
+      storageStem: null,
       thumbnailKey: null,
     });
 
@@ -422,6 +423,7 @@ describe("video.service", () => {
       eventMarkers: [],
       contentType: null,
       uploadStatus: "ready",
+      storageStem: null,
       thumbnailKey: null,
     });
 

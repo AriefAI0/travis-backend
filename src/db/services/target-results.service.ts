@@ -10,7 +10,7 @@ import { listSessionsByIds } from "./session.service";
 import { listVideoClipPlaybackByResultIds } from "./video.service";
 import { listResultImageSummariesByResultIds, mintTimelineThumbnailUrl } from "./result-media.service";
 import { listPendingImageResultIds } from "../repositories/result-image.repository";
-import { listPlayableClipIds, playbackUrl } from "./recording-playback.service";
+import { clipPlaybackUrl, listPlayableClipIds } from "./recording-playback.service";
 
 export type TargetResultsQuery = {
   descriptionId?: number;
@@ -124,9 +124,7 @@ const buildSessions = async (results: ResultRow[], lookups: EvidenceLookups) => 
                     eventMarkers: clipPlayback.eventMarkers,
                     contentType: clipPlayback.contentType,
                     uploadStatus: clipPlayback.uploadStatus,
-                    videoUrl: playableClipIds.has(clipPlayback.clipId)
-                      ? playbackUrl({ kind: "clip", id: clipPlayback.clipId })
-                      : null,
+                    videoUrl: await clipPlaybackUrl(clipPlayback, playableClipIds),
                     thumbnailUrl: await mintTimelineThumbnailUrl(clipPlayback.thumbnailKey),
                   })),
                 ),
