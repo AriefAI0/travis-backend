@@ -274,6 +274,12 @@ export function pipelineClipObjectKey(
   return ext ? `${stem}/clip-${clipId}.${ext}` : null;
 }
 
+// poster frame next to the clip it came from; one folder holds video + still
+// flow: stem + clip > <stem>/clip-<id>-poster.jpg > minted as thumbnailUrl
+export function pipelineClipPosterKey(stem: string, clipId: number): string {
+  return `${stem}/clip-${clipId}-poster.jpg`;
+}
+
 export function pipelineClipLeaf(input: PipelineClipLeafInput): Leaf | null {
   const key = pipelineClipObjectKey(
     pipelineClipStem(input),

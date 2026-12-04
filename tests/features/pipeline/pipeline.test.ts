@@ -161,6 +161,67 @@ describe("pipeline import", () => {
 
     expect(res.status).toBe(400);
   });
+
+  // a blank table is filled by one sheet, keeping its id
+  it("fills a blank table with the imported sheet", async () => {
+    const blank = await app.request("/api/v1/pipeline/sessions", {
+      method: "POST",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ descriptionId: DESCRIPTION_ID }),
+    });
+    const table = await json(blank);
+    expect(blank.status).toBe(201);
+    expect(table.data.sheetName).toBe("Table 1");
+
+    const res = await importWorkbook(await makeWorkbook(EVENT_ROWS), { sessionId: String(table.data.sessionId) });
+    const body = await json(res);
+    expect(body.data.sessions).toHaveLength(1);
+    expect(body.data.sessions[0].sessionId).toBe(table.data.sessionId);
+
+    const sessions = await json(
+      await app.request(`/api/v1/pipeline/sessions?descriptionId=${DESCRIPTION_ID}`, { headers: bearer(token) }),
+    );
+    expect(sessions.data.sessions).toHaveLength(1);
+    expect(sessions.data.sessions[0].sheetName).toBe("V001R");
+  });
+
+  // one table holds one sheet, so extra sheets are a client mistake
+  it("rejects a workbook with two event sheets", async () => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("CONFIG").addRow(["PIPELINE", "config"]);
+    for (const name of ["V001R", "V002R"]) {
+      const sheet = workbook.addWorksheet(name);
+      sheet.addRow([`TRAVIS PIPELINE EVENT LOG - ${name}`, "13/11/2026", "DS", "KP 0.000 to 0.900"]);
+      sheet.addRow(HEADER);
+      sheet.addRow(EVENT_ROWS[0]);
+    }
+
+    const res = await importWorkbook(Buffer.from(await workbook.xlsx.writeBuffer()));
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("pipeline sessions", () => {
+  // numbering climbs per table, never reusing a name
+  it("numbers blank tables in order", async () => {
+    const names: string[] = [];
+    for (const expected of ["Table 1", "Table 2"]) {
+      const res = await app.request("/api/v1/pipeline/sessions", {
+        method: "POST",
+        headers: { ...bearer(token), "content-type": "application/json" },
+        body: JSON.stringify({ descriptionId: DESCRIPTION_ID }),
+      });
+      const body = await json(res);
+      expect(body.data.sheetName).toBe(expected);
+      names.push(body.data.sheetName);
+    }
+
+    const sessions = await json(
+      await app.request(`/api/v1/pipeline/sessions?descriptionId=${DESCRIPTION_ID}`, { headers: bearer(token) }),
+    );
+    expect(sessions.data.sessions.map((s: { sheetName: string }) => s.sheetName).sort()).toEqual(names);
+    expect(sessions.data.sessions[0].eventCount).toBe(0);
+  });
 });
 
 describe("pipeline events", () => {
@@ -249,6 +310,7 @@ describe("pipeline clips", () => {
     );
     expect(list.data).toHaveLength(1);
     expect(list.data[0].uploadStatus).toBe("pending");
+    expect(list.data[0].thumbnailUrl).toBeNull();
   });
 
   it("refuses a play url before the clip is ready", async () => {

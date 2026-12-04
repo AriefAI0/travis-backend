@@ -1,6 +1,11 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import type { Caller } from "../../lib/caller";
+import { env } from "../../config/env";
 import { AppError, notFound } from "../../lib/error";
-import { probeUploadedVideo } from "../../lib/ffmpeg";
+import { probeUploadedVideo, runFfmpegBounded } from "../../lib/ffmpeg";
 import { log } from "../../lib/logger";
 import { minio } from "../../lib/minio_storage/clients";
 import {
@@ -17,7 +22,7 @@ import {
   partSizeFor,
   type UploadedPart,
 } from "../../lib/minio_storage/multipart";
-import { pipelineClipLeaf, pipelineClipStem } from "../../lib/minio_storage/paths";
+import { pipelineClipLeaf, pipelineClipPosterKey, pipelineClipStem } from "../../lib/minio_storage/paths";
 import { db, type DbOrTx } from "../client";
 import { findProjectById } from "../repositories/project.repository";
 import { findResultById } from "../repositories/result.repository";
@@ -47,6 +52,7 @@ export type PipelineClipView = {
   kpEnd: string | null;
   uploadStatus: string;
   browserPlayable: boolean;
+  thumbnailUrl: string | null;
 };
 
 // clip > session > result > org-scoped project > storage leaf
@@ -260,7 +266,30 @@ export const finalizePipelineClip = async (
     database,
   );
 
-  return { clipId, uploadStatus: "ready" as const, durationMs, browserPlayable, contentType: clip.contentType };
+  // poster is best effort: a failure costs a thumbnail, never the upload
+  let thumbnailUrl: string | null = null;
+  try {
+    await storeClipPoster(loaded.stem, clipId, durationMs, await mintGetUrl(leaf.bucket, leaf.key));
+    thumbnailUrl = await mintGetUrl(
+      leaf.bucket,
+      pipelineClipPosterKey(loaded.stem, clipId),
+      THUMBNAIL_TTL_SECONDS,
+    );
+  } catch (error) {
+    log.warn("pipeline clip poster failed", {
+      clipId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  return {
+    clipId,
+    uploadStatus: "ready" as const,
+    durationMs,
+    browserPlayable,
+    contentType: clip.contentType,
+    thumbnailUrl,
+  };
 };
 
 // playable or downloadable url for a ready clip
@@ -300,20 +329,81 @@ export const getPipelineClipUrl = async (
 export const listPipelineClips = async (sessionId: number, caller: Caller, database?: DbOrTx) => {
   await loadPipelineSessionForCaller(sessionId, caller, database);
   const clips = await listPipelineClipRecordsBySessionId(sessionId, database);
-  return clips.map(
-    (clip): PipelineClipView => ({
-      clipId: clip.clipId,
-      fileName: clip.originalFileName,
-      contentType: clip.contentType,
-      fileSizeBytes: clip.fileSizeBytes,
-      durationMs: clip.durationMs,
-      sequence: clip.sequence,
-      kpStart: clip.kpStart,
-      kpEnd: clip.kpEnd,
-      uploadStatus: clip.uploadStatus,
-      browserPlayable: clip.browserPlayable === true,
-    }),
+  return Promise.all(
+    clips.map(
+      async (clip): Promise<PipelineClipView> => ({
+        clipId: clip.clipId,
+        fileName: clip.originalFileName,
+        contentType: clip.contentType,
+        fileSizeBytes: clip.fileSizeBytes,
+        durationMs: clip.durationMs,
+        sequence: clip.sequence,
+        kpStart: clip.kpStart,
+        kpEnd: clip.kpEnd,
+        uploadStatus: clip.uploadStatus,
+        browserPlayable: clip.browserPlayable === true,
+        thumbnailUrl: await clipThumbnailUrl(clip.storageStem, clip.clipId, clip.uploadStatus),
+      }),
+    ),
   );
+};
+
+// poster links are cached by the app, so they outlive a session read
+const THUMBNAIL_TTL_SECONDS = 24 * 60 * 60;
+const POSTER_WIDTH = 1280;
+
+// only a finished clip has a poster next to its video
+const clipThumbnailUrl = (
+  stem: string | null,
+  clipId: number,
+  uploadStatus: string,
+): Promise<string> | null =>
+  stem && uploadStatus === "ready"
+    ? mintGetUrl(env.BUCKET_MEDIA, pipelineClipPosterKey(stem, clipId), THUMBNAIL_TTL_SECONDS)
+    : null;
+
+// grab one frame next to the clip object; caller catches, the clip stays ready
+// flow: presigned url > temp dir > ffmpeg still > put poster.jpg
+const storeClipPoster = async (
+  stem: string,
+  clipId: number,
+  durationMs: number,
+  url: string,
+): Promise<void> => {
+  const directory = await mkdtemp(path.join(tmpdir(), `pipeline-poster-${clipId}-`));
+  try {
+    const file = path.join(directory, "poster.jpg");
+    // a clip shorter than a second would seek past its own end
+    const atSeconds = durationMs >= 2000 ? 1 : 0;
+
+    await runFfmpegBounded(
+      env.FFMPEG_PATH,
+      [
+        "-y",
+        "-ss",
+        String(atSeconds),
+        "-i",
+        url,
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        "-vf",
+        `scale=${POSTER_WIDTH}:-2`,
+        file,
+      ],
+      env.FFMPEG_TIMEOUT_MS,
+    );
+
+    const body = await readFile(file);
+    if (body.byteLength === 0) throw new Error("ffmpeg wrote an empty poster");
+
+    await minio.putObject(env.BUCKET_MEDIA, pipelineClipPosterKey(stem, clipId), body, body.byteLength, {
+      "Content-Type": "image/jpeg",
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 };
 
 // drop one clip row and its stored object

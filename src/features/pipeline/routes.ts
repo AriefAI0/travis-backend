@@ -11,6 +11,7 @@ import {
 import { importPipelineSheets } from "../../db/services/pipeline-import.service";
 import {
   addPipelineEvent,
+  createBlankPipelineSession,
   editPipelineEvent,
   getPipelineSession,
   listPipelineSessionsForTarget,
@@ -91,6 +92,13 @@ export const pipelineRoutes = (database?: DbOrTx) => {
     return ok(c, await removePipelineSession(sessionId, callerOf(c), database));
   });
 
+  // a blank table behind the app's "+ Table" tab, filled later
+  // flow: target > pipeline result > empty "Table N" session
+  routes.post(`${PREFIX}/sessions`, async (c) => {
+    const body = await parseBody(c, pipelineTargetSchema);
+    return ok(c, await createBlankPipelineSession(body, callerOf(c), database), 201);
+  });
+
   // ---- import ----
 
   // parse only, no writes: the app previews sheets before importing them
@@ -124,11 +132,12 @@ export const pipelineRoutes = (database?: DbOrTx) => {
       partCodeId: idField(form, "partCodeId"),
     };
     const replace = form.get("replace") === "true";
+    const sessionId = idField(form, "sessionId");
 
     return ok(
       c,
       await importPipelineSheets(
-        { fileName: workbook.fileName, replace },
+        { fileName: workbook.fileName, replace, sessionId },
         sheets,
         target,
         callerOf(c),

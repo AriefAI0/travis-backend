@@ -7,6 +7,7 @@ import {
 } from "../../db/repositories/planned-inspection.repository";
 import { findProjectById } from "../../db/repositories/project.repository";
 import { writeAudit, type AuditAction } from "../../db/services/audit.service";
+import { assertPlannedInspectionExclusivity } from "../../db/services/planned-inspection.service";
 import { callerOf, requireCan, requireUser, type AuthVariables } from "../../lib/auth/middleware";
 import type { Caller } from "../../lib/caller";
 import { notFound } from "../../lib/error";
@@ -79,6 +80,7 @@ export const plannedInspectionRoutes = (database?: DbOrTx) => {
     const input = await parseBody(c, createPlannedInspectionSchema);
     const caller = callerOf(c);
     await assertProjectInOrg(input.projectId, caller.organizationId);
+    await assertPlannedInspectionExclusivity(input, database);
     const row = await writePlanned(caller, "create", (tx) =>
       createPlannedInspectionRecord(input, tx),
     );

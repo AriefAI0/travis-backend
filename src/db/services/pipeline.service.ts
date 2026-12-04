@@ -3,8 +3,10 @@ import { AppError, notFound } from "../../lib/error";
 import { log } from "../../lib/logger";
 import { minio } from "../../lib/minio_storage/clients";
 import { env } from "../../config/env";
+import { mintGetUrl } from "../../lib/minio_storage/mint";
 import {
   pipelineClipObjectKey,
+  pipelineClipPosterKey,
 } from "../../lib/minio_storage/paths";
 import { db, type DbOrTx } from "../client";
 import { findProjectById } from "../repositories/project.repository";
@@ -45,6 +47,7 @@ export type PipelineClipView = {
   fileSizeBytes: number | null;
   browserPlayable: boolean | null;
   uploadStatus: PipelineClipRow["uploadStatus"];
+  thumbnailUrl: string | null;
 };
 
 export type PipelineEventView = {
@@ -83,7 +86,8 @@ export type PipelineSessionDetailView = PipelineSessionView & {
 };
 
 // numeric columns stay strings; timestamps become ISO for the client
-const toClipView = (clip: PipelineClipRow): PipelineClipView => ({
+// flow: row > view > mint poster link for a finished clip
+const toClipView = async (clip: PipelineClipRow): Promise<PipelineClipView> => ({
   clipId: clip.clipId,
   sessionId: clip.sessionId,
   sequence: clip.sequence,
@@ -95,7 +99,20 @@ const toClipView = (clip: PipelineClipRow): PipelineClipView => ({
   fileSizeBytes: clip.fileSizeBytes,
   browserPlayable: clip.browserPlayable,
   uploadStatus: clip.uploadStatus,
+  thumbnailUrl: await thumbnailUrlOf(clip),
 });
+
+// poster lives next to the clip; long ttl because the app caches the image
+const THUMBNAIL_TTL_SECONDS = 24 * 60 * 60;
+
+const thumbnailUrlOf = async (clip: PipelineClipRow): Promise<string | null> => {
+  if (clip.uploadStatus !== "ready" || !clip.storageStem) return null;
+  return mintGetUrl(
+    env.BUCKET_MEDIA,
+    pipelineClipPosterKey(clip.storageStem, clip.clipId),
+    THUMBNAIL_TTL_SECONDS,
+  );
+};
 
 export const toEventView = (event: PipelineEventRow): PipelineEventView => ({
   eventId: event.eventId,
@@ -115,7 +132,7 @@ export const toEventView = (event: PipelineEventRow): PipelineEventView => ({
 const toSessionView = (
   session: PipelineSessionRow,
   counts: { eventCount: number; inspectedCount: number },
-  clips: PipelineClipRow[],
+  clips: PipelineClipView[],
 ): PipelineSessionView => ({
   sessionId: session.sessionId,
   resultId: session.resultId,
@@ -129,7 +146,7 @@ const toSessionView = (
   eventCount: counts.eventCount,
   inspectedCount: counts.inspectedCount,
   clipCount: clips.length,
-  clips: clips.map(toClipView),
+  clips,
 });
 
 // ---- guards ----
@@ -222,6 +239,42 @@ export const addPipelineEvents = async (
   return inserted;
 };
 
+// a blank table the app adds before any Excel exists
+// flow: target > result > first free "Table N" > empty session
+const BLANK_SHEET_PREFIX = "Table";
+
+export const createBlankPipelineSession = async (
+  target: PipelineTargetInput,
+  caller: Caller,
+  database: DbOrTx = db,
+): Promise<PipelineSessionView> => {
+  const resultRow = await getOrCreatePipelineResult(target, caller, database);
+  if (!resultRow) throw new Error("pipeline result insert returned no row");
+
+  const existing = await listPipelineSessionRecordsByResultId(resultRow.resultId, database);
+  const taken = new Set(existing.map((session) => session.sheetName));
+
+  // numbering never reuses a name, so a deleted table leaves a gap
+  let index = existing.length + 1;
+  while (taken.has(`${BLANK_SHEET_PREFIX} ${index}`)) index += 1;
+
+  const session = await addPipelineSession(
+    {
+      resultId: resultRow.resultId,
+      sheetName: `${BLANK_SHEET_PREFIX} ${index}`,
+      direction: null,
+      kpDirection: "asc",
+      kpStart: null,
+      kpEnd: null,
+      sessionDate: null,
+      sourceFileName: null,
+    },
+    database,
+  );
+
+  return toSessionView(session, { eventCount: 0, inspectedCount: 0 }, []);
+};
+
 // ---- reads ----
 
 export const listPipelineSessions = async (
@@ -252,11 +305,17 @@ export const listPipelineSessions = async (
     clipsBySession.set(clip.sessionId, list);
   }
 
-  return sessions.map((session) =>
-    toSessionView(
-      session,
-      countBySession.get(session.sessionId) ?? { sessionId: session.sessionId, eventCount: 0, inspectedCount: 0 },
-      clipsBySession.get(session.sessionId) ?? [],
+  return Promise.all(
+    sessions.map(async (session) =>
+      toSessionView(
+        session,
+        countBySession.get(session.sessionId) ?? {
+          sessionId: session.sessionId,
+          eventCount: 0,
+          inspectedCount: 0,
+        },
+        await Promise.all((clipsBySession.get(session.sessionId) ?? []).map(toClipView)),
+      ),
     ),
   );
 };
@@ -279,7 +338,7 @@ export const getPipelineSession = async (
     ...toSessionView(
       session,
       counts[0] ?? { sessionId, eventCount: 0, inspectedCount: 0 },
-      clips,
+      await Promise.all(clips.map(toClipView)),
     ),
     events: events.map(toEventView),
   };

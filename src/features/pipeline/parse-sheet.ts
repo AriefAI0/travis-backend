@@ -1,5 +1,7 @@
 import ExcelJS from "exceljs";
 
+import { AppError } from "../../lib/error";
+
 // one parsed event row, ready for the DB
 export type ParsedPipelineEvent = {
   eventType: string;
@@ -344,13 +346,20 @@ export const parsePipelineWorkbook = async (
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
 
-  const sheets: ParsedPipelineSheet[] = [];
-  workbook.eachSheet((sheet) => {
+  const sheets = workbook.worksheets.filter(
     // config tabs and explicitly filtered tabs never become sessions
-    if (/config/i.test(sheet.name)) return;
-    if (options.sheet && sheet.name !== options.sheet) return;
-    sheets.push(parseSheet(sheet));
-  });
+    (sheet) => !/config/i.test(sheet.name) && (!options.sheet || sheet.name === options.sheet),
+  );
 
-  return sheets;
+  // one workbook is one table, so a second data sheet has nowhere to land
+  if (sheets.length > 1) {
+    const names = sheets.map((sheet) => sheet.name).join(", ");
+    throw new AppError(
+      400,
+      "validation_error",
+      `file: one sheet per workbook (found ${sheets.length}: ${names})`,
+    );
+  }
+
+  return sheets.map(parseSheet);
 };
