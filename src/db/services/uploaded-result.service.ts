@@ -455,6 +455,7 @@ export const getUploadedClipPlayUrl = async (
     expiresAt: new Date(Date.now() + TTL_SECONDS * 1000).toISOString(),
     durationMs: clip.endOffsetMs ?? 0,
     contentType: clip.contentType,
+    fileSizeBytes: clip.fileSizeBytes,
     // whole files play natively; segmented live recordings stay on HLS
     playback: "native" as const,
     browserPlayable: clip.browserPlayable === true,

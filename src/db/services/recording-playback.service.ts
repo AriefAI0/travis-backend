@@ -5,13 +5,17 @@
 // base it used for this read, which is the only address that reaches us.
 
 import type { DbOrTx } from "../client";
+import { env } from "../../config/env";
 import { mintPlaybackToken, type PlaybackScope } from "../../lib/playback_token";
+import { mintGetUrl } from "../../lib/minio_storage/mint";
+import { uploadedClipObjectKey } from "../../lib/minio_storage/paths";
 import {
   findIngestSegmentRecord,
   findPlayableIngestRecord,
   listFirstSegmentIngestIds,
   listIngestRecordsByClipIds,
 } from "../repositories/recording-ingest.repository";
+import type { VideoClipPlaybackRow } from "../repositories/video-clip.repository";
 import type { recordingIngest } from "../schema";
 
 // the frozen range and the contiguous prefix both bound what a token may reach
@@ -33,6 +37,26 @@ export const playbackUrl = (scope: PlaybackScope): string => {
   const token = encodeURIComponent(mintPlaybackToken(scope));
   return `/api/v2/hls/${scope.kind}/${scope.id}/index.m3u8?t=${token}`;
 };
+
+// Uploaded clips have no segments to stream, so they play from their own
+// object. Absolute URL: the app passes schemes through untouched.
+export const uploadedClipPlaybackUrl = async (
+  clip: Pick<VideoClipPlaybackRow, "clipId" | "contentType" | "uploadStatus" | "storageStem">,
+): Promise<string | null> => {
+  if (clip.uploadStatus !== "ready" || !clip.storageStem) return null;
+
+  const key = uploadedClipObjectKey(clip.storageStem, clip.clipId, clip.contentType ?? "");
+  return key ? mintGetUrl(env.BUCKET_MEDIA, key) : null;
+};
+
+// A clip plays from HLS when its ingest is ready, else from its own upload.
+export const clipPlaybackUrl = async (
+  clip: VideoClipPlaybackRow,
+  playableClipIds: Set<number>,
+): Promise<string | null> =>
+  playableClipIds.has(clip.clipId)
+    ? playbackUrl({ kind: "clip", id: clip.clipId })
+    : uploadedClipPlaybackUrl(clip);
 
 export const mintRecordingPlaybackUrl = async (
   scope: PlaybackScope,

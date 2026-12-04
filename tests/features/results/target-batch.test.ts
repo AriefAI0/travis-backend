@@ -140,6 +140,49 @@ describe("target results batch route", () => {
     expect((await json(res)).code).toBe("validation_error");
   });
 
+  it("plays an uploaded clip from its own object, not from HLS", async () => {
+    await seedTargets();
+
+    const [ready, pending] = await testDb
+      .insert(schema.videoClip)
+      .values([
+        {
+          resultId: 5001,
+          sourceKind: "uploaded",
+          storageStem: "2026-01-01/project-1/stem",
+          contentType: "video/mp4",
+          fileSizeBytes: 1234,
+          originalFileName: "walkaround.mp4",
+          uploadStatus: "ready",
+          startOffsetMs: 0,
+          endOffsetMs: 5_000,
+        },
+        {
+          resultId: 5001,
+          sourceKind: "uploaded",
+          storageStem: "2026-01-01/project-1/pending",
+          contentType: "video/mp4",
+          uploadStatus: "pending",
+          startOffsetMs: 0,
+          endOffsetMs: null,
+        },
+      ])
+      .returning();
+
+    const batch = await json(await post({ descriptionIds: [100], partCodeIds: [] }));
+    const clips = batch.data["description:100"].sessions[0].results[0].clips;
+
+    const readyClip = clips.find((clip: { clipId: number }) => clip.clipId === ready!.clipId);
+    expect(readyClip.videoUrl).toContain(`clip-${ready!.clipId}.mp4`);
+    expect(readyClip.videoUrl).toContain("X-Amz-Signature");
+    // the drawer needs both to pick the native player over HLS
+    expect(readyClip).toMatchObject({ sourceKind: "uploaded", uploadStatus: "ready" });
+
+    // a pending upload has no object to serve yet, so it offers no player
+    const pendingClip = clips.find((clip: { clipId: number }) => clip.clipId === pending!.clipId);
+    expect(pendingClip.videoUrl).toBeNull();
+  });
+
   it("answers an empty request with an empty map", async () => {
     const batch = await json(await post({ descriptionIds: [], partCodeIds: [] }));
 

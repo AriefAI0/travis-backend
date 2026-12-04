@@ -33,6 +33,7 @@ import type { Action, Subject } from "../../lib/auth/permissions";
 import { excelCreateSchema, excelPreviewSchema, type ExcelExportListItem } from "../../types/api";
 import { EXPORT_TTL_MS } from "../../db/services/excel-export.service";
 import { estimateExportSizes } from "./estimate";
+import { gatherPipelineExport, pipelineScopeOf } from "./pipeline-export";
 import { bareWorkbook, exportFilename, shippedStem, typeFilename } from "./workbook";
 import { kickExcelExportWorker } from "./worker";
 
@@ -91,6 +92,26 @@ export const excelExportRoutes = (database?: DbOrTx) => {
     await requireProject(projectId, caller);
 
     const { types, targets } = await parseBody(c, excelPreviewSchema);
+
+    // a pipeline table answers with its own counts: no datasheet crawl runs
+    const pipeline = pipelineScopeOf(targets);
+    if (pipeline) {
+      const data = await gatherPipelineExport({ ...pipeline, projectId }, caller.organizationId, database);
+      return ok(c, {
+        pipeline: {
+          sessionId: pipeline.sessionId,
+          sheetName: data.sheet.sheet,
+          eventCount: data.sheets.reduce((sum, sheet) => sum + sheet.rows.length, 0),
+          clipCount: data.clips.length,
+          tables: data.sheets.map((sheet, index) => ({
+            sessionId: pipeline.sessionIds?.[index] ?? pipeline.sessionId,
+            sheetName: sheet.sheet,
+            eventCount: sheet.rows.length,
+          })),
+        },
+      });
+    }
+
     const parsed = parseDatasheetTargets(targets);
 
     const [counts, preview] = await Promise.all([
@@ -112,7 +133,9 @@ export const excelExportRoutes = (database?: DbOrTx) => {
 
     const { types, targets, media, name } = await parseBody(c, excelCreateSchema);
     // the selection is validated here, so a bad key fails before the row exists
-    parseDatasheetTargets(targets);
+    const pipeline = pipelineScopeOf(targets);
+    if (pipeline) await gatherPipelineExport({ ...pipeline, projectId }, caller.organizationId, database);
+    else parseDatasheetTargets(targets);
 
     const row = await createExcelExport(
       { projectId, types, targets, media, name },
@@ -184,27 +207,40 @@ export const excelExportRoutes = (database?: DbOrTx) => {
     }
 
     const project = await findProjectById(row.projectId, caller.organizationId, database);
-    // a typed name always ships inside a zip folder. Only an unnamed raw
-    // export with at most one sheet opens straight from the download.
-    const counts = await countExcelResults(
-      row.projectId,
-      parseDatasheetTargets(row.targets),
-      caller.organizationId,
-      database,
-    );
-    const typesWithRows = (row.types as string[]).filter((type) => (counts[type] ?? 0) > 0);
-    const bare = bareWorkbook(row.name, typesWithRows.length);
-    // a bare workbook leads with its type and the build time. A zero-row
-    // export falls back to the first requested type, never a made-up one.
-    const bareType = typesWithRows[0] ?? (row.types as string[])[0] ?? "export";
-    // a typed name names the zip and its root; a blank one keeps the project
-    // and the day
-    const filename = bare
-      ? typeFilename(bareType, row.createdAt)
-      : exportFilename(
-          shippedStem(row.name, project?.title ?? "export", row.createdAt),
-          "zip",
-        );
+    const pipeline = pipelineScopeOf(row.targets);
+    let filename: string;
+
+    if (pipeline) {
+      // one table: raw ships the workbook alone, media ships it inside a zip
+      filename =
+        row.media === "raw"
+          ? typeFilename("PIPELINE", row.createdAt)
+          : exportFilename(
+              shippedStem(row.name, project?.title ?? "export", row.createdAt),
+              "zip",
+            );
+    } else {
+      // a typed name always ships inside a zip folder. Only an unnamed raw
+      // export with at most one sheet opens straight from the download.
+      const counts = await countExcelResults(
+        row.projectId,
+        parseDatasheetTargets(row.targets),
+        caller.organizationId,
+        database,
+      );
+      const typesWithRows = (row.types as string[]).filter((type) => (counts[type] ?? 0) > 0);
+      // a bare workbook leads with its type and the build time. A zero-row
+      // export falls back to the first requested type, never a made-up one.
+      const bareType = typesWithRows[0] ?? (row.types as string[])[0] ?? "export";
+      // a typed name names the zip and its root; a blank one keeps the project
+      // and the day
+      filename = bareWorkbook(row.name, typesWithRows.length)
+        ? typeFilename(bareType, row.createdAt)
+        : exportFilename(
+            shippedStem(row.name, project?.title ?? "export", row.createdAt),
+            "zip",
+          );
+    }
     const url = await mintDownloadUrl(env.BUCKET_MEDIA, row.packageKey, filename, ttl);
 
     log.debug("excel export download url minted", { id: row.id, ttl });

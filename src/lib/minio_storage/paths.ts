@@ -237,6 +237,58 @@ export function uploadedClipLeaf(input: UploadedClipLeafInput): Leaf | null {
   return key ? { bucket: env.BUCKET_MEDIA, key } : null;
 }
 
+export interface PipelineClipLeafInput {
+  projectNumber: number;
+  projectTitle: string;
+  uploadedAt: Date;
+  resultId: number;
+  sheetName: string;
+  clipId: number;
+  contentType: string;
+}
+
+// pipeline event log: one folder per (result, sheet), never per result clip
+// flow: project > pipeline-clip-<resultId>-<sheet> > clip-<id>.<ext>
+export function pipelineClipStem(
+  input: Omit<PipelineClipLeafInput, "clipId" | "contentType">,
+): string {
+  const root = projectFolder({
+    projectNumber: input.projectNumber,
+    projectTitle: input.projectTitle,
+    displayNumber: 0,
+    startEpoch: Math.floor(input.uploadedAt.getTime() / 1000),
+  });
+
+  const folder = `pipeline-clip-${input.resultId}`;
+  const sheet = slugify(input.sheetName);
+  return sheet ? `${root}/${folder}-${sheet}` : `${root}/${folder}`;
+}
+
+// object key for a pipeline clip, from the stem its row already holds
+export function pipelineClipObjectKey(
+  stem: string,
+  clipId: number,
+  contentType: string,
+): string | null {
+  const ext = videoExtension(contentType);
+  return ext ? `${stem}/clip-${clipId}.${ext}` : null;
+}
+
+// poster frame next to the clip it came from; one folder holds video + still
+// flow: stem + clip > <stem>/clip-<id>-poster.jpg > minted as thumbnailUrl
+export function pipelineClipPosterKey(stem: string, clipId: number): string {
+  return `${stem}/clip-${clipId}-poster.jpg`;
+}
+
+export function pipelineClipLeaf(input: PipelineClipLeafInput): Leaf | null {
+  const key = pipelineClipObjectKey(
+    pipelineClipStem(input),
+    input.clipId,
+    input.contentType,
+  );
+  return key ? { bucket: env.BUCKET_MEDIA, key } : null;
+}
+
 // raw and annotated twins of one image, minted from a stored stem.
 // A readable stem names the file by its id. A legacy numeric stem keeps the
 // names already on disk, so every image uploaded before this change resolves.
