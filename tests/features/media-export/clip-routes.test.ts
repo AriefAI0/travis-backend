@@ -172,6 +172,53 @@ describe("clip export routes", () => {
     expect((await json(res)).code).toBe("export_not_ready");
   });
 
+  it("reports a queued job as running with no percent yet", async () => {
+    await seedClip();
+    const job = await startClipExportRecord(7, testDb);
+
+    const res = await request(`/api/v1/jobs/${job!.jobId}/status`);
+    expect(res.status).toBe(200);
+    expect((await json(res)).data).toMatchObject({
+      jobId: job!.jobId,
+      clipId: 7,
+      status: "running",
+      progress: 0,
+      error: null,
+    });
+  });
+
+  it("reports a finished job as done at 100", async () => {
+    await seedClip();
+    const job = await startClipExportRecord(7, testDb);
+    await markClipExportReady(
+      job!.jobId,
+      { objectKey: "stem/exports/merged-3.mkv", filename: "merged-3.mkv", sizeBytes: 10 },
+      testDb,
+    );
+
+    const res = await request(`/api/v1/jobs/${job!.jobId}/status`);
+    expect(res.status).toBe(200);
+    expect((await json(res)).data).toMatchObject({ status: "done", progress: 100 });
+  });
+
+  it("answers 404 for a job id that never existed", async () => {
+    await seedClip();
+    const res = await request("/api/v1/jobs/999/status");
+    expect(res.status).toBe(404);
+  });
+
+  it("refuses to merge an uploaded clip", async () => {
+    await seedClip();
+    await testDb
+      .update(schema.videoClip)
+      .set({ sessionId: null, sourceKind: "uploaded", storageStem: "stem", contentType: "video/mp4" })
+      .where(eq(schema.videoClip.clipId, 7));
+
+    const res = await request("/api/v1/clips/7/export", { method: "POST" });
+    expect(res.status).toBe(409);
+    expect((await json(res)).code).toBe("not_exportable");
+  });
+
   it("reads a clip in another org as absent", async () => {
     await seedClip();
     const [otherOrg] = await testDb

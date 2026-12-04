@@ -19,13 +19,15 @@ import type { Caller } from "../../lib/caller";
 import { parseId } from "../../lib/parse";
 import { ok } from "../../lib/response";
 import { findProjectById } from "../../db/repositories/project.repository";
-import { findSessionById } from "../../db/repositories/session.repository";
+import { findResultById } from "../../db/repositories/result.repository";
 import { findVideoClipById } from "../../db/repositories/video-clip.repository";
 import { findPlayableIngestRecord } from "../../db/repositories/recording-ingest.repository";
+import { findClipExportById } from "../../db/repositories/clip-export.repository";
 import {
   clipExportState,
   getClipExport,
   getClipExportDownload,
+  getClipExportJobStatus,
   startClipExport,
 } from "../../db/services/clip-export.service";
 
@@ -71,15 +73,14 @@ export const exportRoutes = (database?: DbOrTx) => {
     throw notImplemented("Recording export status", EXPORT_STATUS_SHAPE);
   });
 
-  // org scoping walks clip > session > project, then reads as absent
+  // org scoping walks clip > result > project, then reads as absent.
+  // The result owns the project, so sessionless uploads scope the same way.
   const clipVisible = async (clipId: number, caller: Caller) => {
     const clip = await findVideoClipById(clipId, database);
     if (!clip) return false;
-    // uploaded clips have no session, so they cannot be traced to a project yet
-    if (clip.sessionId === null) return false;
-    const session = await findSessionById(clip.sessionId, database);
-    if (!session) return false;
-    return (await findProjectById(session.projectId, caller.organizationId, database)) !== null;
+    const result = await findResultById(clip.resultId, database);
+    if (!result) return false;
+    return (await findProjectById(result.projectId, caller.organizationId, database)) !== null;
   };
 
   routes.post(
@@ -92,7 +93,16 @@ export const exportRoutes = (database?: DbOrTx) => {
       if (!(await clipVisible(clipId, caller))) throw notFound("Clip");
 
       const clip = await findVideoClipById(clipId, database);
-      if (!clip || clip.endOffsetMs === null) {
+      if (!clip) throw notFound("Clip");
+      // uploads are one object already: no segments to merge, save instead
+      if (clip.sourceKind === "uploaded") {
+        throw new AppError(
+          409,
+          "not_exportable",
+          `clip ${clipId} is an uploaded file, use its download link`,
+        );
+      }
+      if (clip.endOffsetMs === null) {
         throw new AppError(409, "clip_open", `clip ${clipId} is still recording`);
       }
       const ingest = await findPlayableIngestRecord({ kind: "clip", id: clipId }, database);
@@ -132,6 +142,22 @@ export const exportRoutes = (database?: DbOrTx) => {
       if (!(await clipVisible(clipId, callerOf(c)))) throw notFound("Clip");
 
       return ok(c, await getClipExportDownload(clipId, database));
+    },
+  );
+
+  // Progress read for a queued export: the client polls this, not the clip.
+  routes.get(
+    "/api/v1/jobs/:jobId/status",
+    requireUser(database),
+    requireCan("read", "Recording"),
+    async (c) => {
+      const jobId = parseId(c, "jobId");
+      const job = await findClipExportById(jobId, database);
+      if (!job || !(await clipVisible(job.clipId, callerOf(c)))) throw notFound("Job");
+
+      const status = await getClipExportJobStatus(jobId, database);
+      if (!status) throw notFound("Job");
+      return ok(c, status);
     },
   );
 

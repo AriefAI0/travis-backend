@@ -32,7 +32,16 @@ import {
 import type { InspectionTypeCode } from "../../types/api";
 import { collectClips } from "./clips";
 import { collectImages } from "./images";
-import { bufferEntry, textEntry, resultFolder, writePackage, type PackageEntry } from "./package";
+import {
+  bufferEntry,
+  objectEntry,
+  readmeEntry,
+  textEntry,
+  resultFolder,
+  writePackage,
+  type PackageEntry,
+} from "./package";
+import { gatherPipelineExport, pipelineScopeOf } from "./pipeline-export";
 import {
   bareWorkbook,
   exportFilename,
@@ -130,6 +139,7 @@ export type ExcelWorkerDeps = {
   move: typeof moveExcelExport;
   read: (id: string, organizationId: number, ownerUserId: string) => Promise<ExcelExportView>;
   gather: typeof gatherExcelExport;
+  gatherPipeline: typeof gatherPipelineExport;
   collectImages: typeof collectImages;
   build: typeof writeTypeWorkbook;
   package: typeof writePackage;
@@ -143,6 +153,7 @@ const defaultDeps: ExcelWorkerDeps = {
   move: moveExcelExport,
   read: getExcelExport,
   gather: gatherExcelExport,
+  gatherPipeline: gatherPipelineExport,
   collectImages,
   build: writeTypeWorkbook,
   package: writePackage,
@@ -269,11 +280,60 @@ const workbookEntries = async (
 };
 
 // flow: gather > (media: images > thumbnails) > one workbook per type > entries
+// flow: session data > workbook > stored clips > xlsx or zip
+// Export selected tables in one workbook.
+const buildPipelinePackage = async (
+  row: ExcelExportView,
+  scope: { sessionId: number; sessionIds?: number[] },
+  signal: AbortSignal,
+  report?: ProgressReporter,
+): Promise<BuiltPackage> => {
+  const data = await excelWorkerDeps.gatherPipeline({ ...scope, projectId: row.projectId }, row.organizationId);
+  const generatedAt = new Date();
+  const workbookName = typeFilename("PIPELINE", generatedAt);
+  const workbook = await excelWorkerDeps.build(data.sheet, { generatedAt, sheets: data.sheets });
+  const errors: string[] = [];
+
+  if (row.media === "raw") {
+    return { kind: "xlsx", body: workbook, name: workbookName, errors };
+  }
+
+  const root = shippedStem(row.name, data.projectTitle, generatedAt);
+  const entries: PackageEntry[] = [
+    readmeEntry([
+      `Project: ${data.projectTitle}`,
+      `Tables: ${data.sheets.map((sheet) => sheet.sheet).join(", ")}`,
+      `Events: ${data.sheets.reduce((sum, sheet) => sum + sheet.rows.length, 0)}`,
+      `Clips: ${data.clips.length}`,
+      `Built: ${generatedAt.toISOString()}`,
+    ]),
+    bufferEntry(`${root}/${workbookName}`, workbook),
+    ...data.clips.map((clip) => objectEntry(`${root}/videos/${clip.fileName}`, clip.key)),
+  ];
+
+  // one file per clip, so the bar counts clips rather than rows
+  const total = entries.length;
+  let done = 0;
+  const counted = entries.map((entry) => ({
+    name: entry.name,
+    open: () => {
+      void report?.media(++done, total);
+      return entry.open();
+    },
+  }));
+
+  return { kind: "zip", entries: counted, name: exportFilename(root, "zip"), errors };
+};
+
 const buildPackage = async (
   row: ExcelExportView,
   signal: AbortSignal,
   report?: ProgressReporter,
 ): Promise<BuiltPackage> => {
+  // Pipeline targets select tables directly.
+  const pipeline = pipelineScopeOf(row.targets);
+  if (pipeline) return buildPipelinePackage(row, pipeline, signal, report);
+
   const data = await excelWorkerDeps.gather(
     row.projectId,
     row.types as InspectionTypeCode[],

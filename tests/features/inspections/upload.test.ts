@@ -355,6 +355,22 @@ describe("uploaded result create", () => {
       expect(data.originalFileName).toBe("clip.mp4");
     });
 
+    it("serves a save link with the original name and size", async () => {
+      const { clipId } = await uploaded();
+      await testDb
+        .update(schema.videoClip)
+        .set({ uploadStatus: "ready", endOffsetMs: 4200, browserPlayable: false })
+        .where(eq(schema.videoClip.clipId, clipId));
+
+      const res = await authRequest(`/api/v1/clips/${clipId}/download`);
+      expect(res.status).toBe(200);
+      const data = (await json(res)).data as Record<string, any>;
+      expect(data.url).toContain(`/clip-${clipId}.mp4`);
+      expect(data.url).toContain("response-content-disposition");
+      expect(data.fileName).toBe("clip.mp4");
+      expect(data.contentType).toBe("video/mp4");
+    });
+
     it("marks an unprobed clip as not browser playable", async () => {
       const { clipId } = await uploaded();
       await testDb

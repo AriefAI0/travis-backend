@@ -60,8 +60,8 @@ describe("export stubs", () => {
 
   test("the stub surface keeps its two 501 routes beside the real clip ones", () => {
     expect(typeof exportRoutes).toBe("function");
-    // 2 v2 stubs + 3 real routes, each with its 2 auth middlewares
-    expect(exportRoutes().routes.length).toBe(11);
+    // 2 v2 stubs + 4 real routes, each with its 2 auth middlewares
+    expect(exportRoutes().routes.length).toBe(14);
   });
 });
 

@@ -53,7 +53,7 @@ export const PREVIEW_ROWS_PER_TYPE = 10;
 export type ExcelCellType = "text" | "number" | "date";
 export type ExcelCell = string | number | Date | null;
 
-export type ExcelColumn = { key: string; label: string; type: ExcelCellType };
+export type ExcelColumn = { key: string; label: string; type: ExcelCellType; numFmt?: string };
 
 export type ExcelTypeContract = {
   type: InspectionTypeCode;

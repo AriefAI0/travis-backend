@@ -56,6 +56,7 @@ export type WorkbookOptions = {
   generatedAt?: Date;
   // absent on a raw export: no media ships, so no media columns
   media?: Map<number, MediaCells>;
+  sheets?: ExcelSheet[];
 };
 
 // A result's shipped media, as the sheet names it. A path runs from the
@@ -112,7 +113,14 @@ const addDataSheet = (
   columns: ExcelColumn[],
   rows: ExcelRow[],
 ) => {
-  const sheet = workbook.addWorksheet(sheetName(name));
+  const base = sheetName(name).replace(/^'+|'+$/g, "") || "Table";
+  let unique = base;
+  let suffix = 1;
+  while (workbook.worksheets.some((sheet) => sheet.name.toLowerCase() === unique.toLowerCase())) {
+    const tail = ` (${++suffix})`;
+    unique = `${base.slice(0, 31 - tail.length)}${tail}`;
+  }
+  const sheet = workbook.addWorksheet(unique);
   layOut(sheet, columns);
 
   for (const row of rows) {
@@ -122,13 +130,14 @@ const addDataSheet = (
     columns.forEach((column, index) => {
       const cell = added.getCell(index + 1);
       if (column.type === "date" && cell.value instanceof Date) cell.numFmt = DATE_FMT;
+      if (column.numFmt) cell.numFmt = column.numFmt;
     });
   }
 
   return sheet;
 };
 
-// One type's workbook: a single sheet, named the type.
+// Write typed sheets into one workbook.
 export const writeTypeWorkbook = async (
   sheet: ExcelSheet,
   options: WorkbookOptions = {},
@@ -137,27 +146,29 @@ export const writeTypeWorkbook = async (
   workbook.creator = "travis";
   workbook.created = options.generatedAt ?? new Date();
 
-  const media = options.media;
-  const columns = media ? [...sheet.columns, ...MEDIA_COLUMNS] : sheet.columns;
-  // every row of a result names its folders, so a filter never hides them
-  const rows = media
-    ? sheet.rows.map((row) => {
-        const cells = media.get(row.resultId);
-        return cells
-          ? {
-              ...row,
-              cells: {
-                ...row.cells,
-                image_folder: cells.imageFolder,
-                images: cells.images,
-                clip_folder: cells.clipFolder,
-                clips: cells.clips,
-              },
-            }
-          : row;
-      })
-    : sheet.rows;
+  for (const table of options.sheets ?? [sheet]) {
+    const media = options.media;
+    const columns = media ? [...table.columns, ...MEDIA_COLUMNS] : table.columns;
+    // Each reading keeps its media references.
+    const rows = media
+      ? table.rows.map((row) => {
+          const cells = media.get(row.resultId);
+          return cells
+            ? {
+                ...row,
+                cells: {
+                  ...row.cells,
+                  image_folder: cells.imageFolder,
+                  images: cells.images,
+                  clip_folder: cells.clipFolder,
+                  clips: cells.clips,
+                },
+              }
+            : row;
+        })
+      : table.rows;
 
-  addDataSheet(workbook, sheet.sheet, columns, rows);
+    addDataSheet(workbook, table.sheet, columns, rows);
+  }
   return Buffer.from(await workbook.xlsx.writeBuffer());
 };

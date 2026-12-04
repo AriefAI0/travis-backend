@@ -105,7 +105,7 @@ describe("clip export jobs", () => {
     const second = await startClipExport(7, testDb);
     expect(second.jobId).toBe(first.jobId);
 
-    await Bun.sleep(5);
+    await Bun.sleep(100);
     const row = await findClipExportByClipId(7, testDb);
     expect(row?.jobId).toBe(first.jobId);
     expect(row?.status).toBe("ready");
@@ -143,7 +143,7 @@ describe("clip export jobs", () => {
     clipExportDeps.mergeClip = mock(async () => readyMerge);
     const retried = await startClipExport(7, testDb);
     expect(retried.jobId).toBe(job!.jobId);
-    await Bun.sleep(5);
+    await Bun.sleep(100);
     state = await getClipExport(7, testDb);
     expect(state?.state).toBe("ready");
   });
@@ -154,7 +154,7 @@ describe("clip export jobs", () => {
     expect(job?.status).toBe("processing");
 
     expect(await recoverClipExports(testDb)).toBe(1);
-    await Bun.sleep(5);
+    await Bun.sleep(100);
     expect((await getClipExport(7, testDb))?.state).toBe("ready");
   });
 

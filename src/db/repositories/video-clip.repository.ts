@@ -17,6 +17,11 @@ export type VideoClipPlaybackRow = {
   // uploaded clips only: playback type and lifecycle flag
   contentType: string | null;
   uploadStatus: "pending" | "ready" | "failed";
+  // uploaded clips only: object stem, the whole source for native playback
+  storageStem: string | null;
+  sourceKind: "live" | "uploaded";
+  // uploads only, from ffprobe at finalize; false means "download to play"
+  browserPlayable: boolean | null;
 };
 
 export const createVideoClipRecord = async (
@@ -111,6 +116,9 @@ export const findVideoClipPlaybackRowById = async (
       thumbnailKey: videoClip.thumbnailKey,
       contentType: videoClip.contentType,
       uploadStatus: videoClip.uploadStatus,
+      storageStem: videoClip.storageStem,
+      sourceKind: videoClip.sourceKind,
+      browserPlayable: videoClip.browserPlayable,
     })
     .from(videoClip)
     .leftJoin(
@@ -141,6 +149,9 @@ export const listVideoClipPlaybackRowsByResultIds = async (
       thumbnailKey: videoClip.thumbnailKey,
       contentType: videoClip.contentType,
       uploadStatus: videoClip.uploadStatus,
+      storageStem: videoClip.storageStem,
+      sourceKind: videoClip.sourceKind,
+      browserPlayable: videoClip.browserPlayable,
     })
     .from(videoClip)
     .leftJoin(

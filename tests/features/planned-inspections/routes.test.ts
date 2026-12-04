@@ -86,6 +86,33 @@ describe("planned inspections", () => {
     expect(neither.status).toBe(400);
   });
 
+  it("refuses PIPELINE next to a structure type on the same target", async () => {
+    await post({ projectId: 1, inspectionTypeCode: "GVI", descriptionId: 100 });
+    const res = await post({ projectId: 1, inspectionTypeCode: "PIPELINE", descriptionId: 100 });
+    expect(res.status).toBe(409);
+    expect((await json(res)).code).toBe("wrong_state");
+  });
+
+  it("refuses a structure type next to PIPELINE on the same target", async () => {
+    await post({ projectId: 1, inspectionTypeCode: "PIPELINE", partCodeId: 300 });
+    const res = await post({ projectId: 1, inspectionTypeCode: "CVI", partCodeId: 300 });
+    expect(res.status).toBe(409);
+  });
+
+  // the untick path stays a plain row delete: pipeline data is never touched
+  it("keeps PIPELINE off other targets and still allows unticking it", async () => {
+    const pipeline = await json(
+      await post({ projectId: 1, inspectionTypeCode: "PIPELINE", descriptionId: 100 }),
+    );
+    const structure = await post({ projectId: 1, inspectionTypeCode: "GVI", partCodeId: 300 });
+    expect(structure.status).toBe(201);
+
+    const removed = await remove(pipeline.data.plannedInspectionId as number);
+    expect(removed.status).toBe(200);
+    const refill = await post({ projectId: 1, inspectionTypeCode: "GVI", descriptionId: 100 });
+    expect(refill.status).toBe(201);
+  });
+
   it("refuses an unknown target with 404", async () => {
     const res = await post({ projectId: 1, inspectionTypeCode: "GVI", descriptionId: 999 });
     expect(res.status).toBe(404);

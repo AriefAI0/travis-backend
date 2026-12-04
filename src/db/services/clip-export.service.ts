@@ -5,7 +5,7 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import type { ClipExportState } from "../../types/api";
+import type { ClipExportJobStatus, ClipExportState } from "../../types/api";
 import { env } from "../../config/env";
 import { AppError } from "../../lib/error";
 import { log } from "../../lib/logger";
@@ -149,6 +149,29 @@ export const getClipExport = async (
 ): Promise<ClipExportState | null> => {
   const row = await findClipExportByClipId(clipId, database);
   return row ? clipExportState(row) : null;
+};
+
+const JOB_STATUS = {
+  processing: "running",
+  ready: "done",
+  failed: "failed",
+} as const;
+
+// flow: job row > client words > percent from state alone
+export const getClipExportJobStatus = async (
+  jobId: number,
+  database?: DbOrTx,
+): Promise<ClipExportJobStatus | null> => {
+  const job = await findClipExportById(jobId, database);
+  if (!job) return null;
+
+  return {
+    jobId: job.jobId,
+    clipId: job.clipId,
+    status: JOB_STATUS[job.status],
+    progress: job.status === "ready" ? 100 : 0,
+    error: job.status === "failed" ? (job.error ?? "export failed") : null,
+  };
 };
 
 // flow: ready row > stored leaf and filename > fresh presigned download URL
