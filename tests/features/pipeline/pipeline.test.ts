@@ -287,6 +287,33 @@ describe("pipeline events", () => {
     expect(detail.data.events).toHaveLength(3);
   });
 
+  // Renaming preserves events and rejects conflicting names.
+  it("renames a table and checks name conflicts", async () => {
+    const sessionId = await seedSession();
+    const patch = (sheetName: string) => app.request(`/api/v1/pipeline/sessions/${sessionId}`, {
+      method: "PATCH",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ sheetName }),
+    });
+    const renamed = await patch("  Survey A  ");
+    expect(renamed.status).toBe(200);
+    expect((await json(renamed)).data.sheetName).toBe("Survey A");
+    const detail = await json(await app.request(`/api/v1/pipeline/sessions/${sessionId}`, {
+      headers: bearer(token),
+    }));
+    expect(detail.data.sheetName).toBe("Survey A");
+    expect(detail.data.events).toHaveLength(3);
+    expect((await patch(" ")).status).toBe(400);
+    expect((await patch("x".repeat(121))).status).toBe(400);
+    const blank = await json(await app.request("/api/v1/pipeline/sessions", {
+      method: "POST",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ descriptionId: DESCRIPTION_ID }),
+    }));
+    expect((await patch(blank.data.sheetName)).status).toBe(409);
+    expect((await patch("Survey A")).status).toBe(200);
+  });
+
   it("keeps other orgs out", async () => {
     const sessionId = await seedSession();
     await testDb.insert(schema.organization).values({ name: "outsider" }).onConflictDoNothing();
@@ -301,6 +328,12 @@ describe("pipeline events", () => {
       headers: bearer(outsider.token),
     });
     expect(res.status).toBe(404);
+    const renamed = await app.request(`/api/v1/pipeline/sessions/${sessionId}`, {
+      method: "PATCH",
+      headers: { ...bearer(outsider.token), "content-type": "application/json" },
+      body: JSON.stringify({ sheetName: "Hidden" }),
+    });
+    expect(renamed.status).toBe(404);
   });
 });
 

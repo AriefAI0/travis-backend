@@ -20,12 +20,14 @@ import {
   findPipelineEventById,
   findPipelineResultIdByTarget,
   findPipelineSessionById,
+  findPipelineSessionBySheet,
   listPipelineClipRecordsBySessionId,
   listPipelineClipRecordsBySessionIds,
   listPipelineEventRecordsBySessionId,
   listPipelineSessionRecordsByResultId,
   maxPipelineEventRowIndex,
   updatePipelineEventById,
+  updatePipelineSessionById,
   type PipelineClipRow,
   type PipelineEventRow,
   type PipelineSessionRow,
@@ -342,6 +344,24 @@ export const getPipelineSession = async (
     ),
     events: events.map(toEventView),
   };
+};
+
+// Rename within the caller's organization.
+// flow: scope > name conflict > save
+export const renamePipelineSession = async (
+  sessionId: number,
+  sheetName: string,
+  caller: Caller,
+  database: DbOrTx = db,
+): Promise<{ sessionId: number; sheetName: string }> => {
+  const { session } = await loadPipelineSessionForCaller(sessionId, caller, database);
+  const existing = await findPipelineSessionBySheet(session.resultId, sheetName, database);
+  if (existing && existing.sessionId !== sessionId) {
+    throw new AppError(409, "session_exists", `Table "${sheetName}" already exists. Choose another name.`);
+  }
+  const updated = await updatePipelineSessionById(sessionId, { sheetName }, database);
+  if (!updated) throw notFound("pipeline session");
+  return { sessionId: updated.sessionId, sheetName: updated.sheetName };
 };
 
 // ---- event writes ----

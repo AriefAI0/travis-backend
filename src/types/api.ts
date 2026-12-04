@@ -1888,6 +1888,11 @@ export const pipelineTargetSchema = z
 
 // One event row. eventType is free text on purpose: the workbook carries
 // types no enum can hold ("CUSTOM REMARKS", chapters, bare remarks).
+// Rename one table without changing its events.
+export const pipelineSessionPatchSchema = z.object({
+  sheetName: z.string().trim().min(1).max(120),
+}).strict();
+
 export const pipelineEventInputSchema = z
   .object({
     eventType: z.string().trim().min(1).max(120),

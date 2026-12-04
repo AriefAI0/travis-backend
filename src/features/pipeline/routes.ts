@@ -17,6 +17,7 @@ import {
   listPipelineSessionsForTarget,
   removePipelineEvent,
   removePipelineSession,
+  renamePipelineSession,
 } from "../../db/services/pipeline.service";
 import { callerOf, requireUser, type AuthVariables } from "../../lib/auth/middleware";
 import { AppError } from "../../lib/error";
@@ -29,6 +30,7 @@ import {
   pipelineEventPatchSchema,
   pipelineFinalizeClipSchema,
   pipelineTargetSchema,
+  pipelineSessionPatchSchema,
 } from "../../types/api";
 import { parsePipelineWorkbook } from "./parse-sheet";
 
@@ -85,6 +87,13 @@ export const pipelineRoutes = (database?: DbOrTx) => {
     const sessionId = parseId(c, "sessionId");
     const eventType = c.req.query("eventType") ?? undefined;
     return ok(c, await getPipelineSession(sessionId, callerOf(c), { eventType }, database));
+  });
+
+  // Check name and organization before renaming.
+  routes.patch(`${PREFIX}/sessions/:sessionId`, async (c) => {
+    const sessionId = parseId(c, "sessionId");
+    const body = await parseBody(c, pipelineSessionPatchSchema);
+    return ok(c, await renamePipelineSession(sessionId, body.sheetName, callerOf(c), database));
   });
 
   routes.delete(`${PREFIX}/sessions/:sessionId`, async (c) => {
