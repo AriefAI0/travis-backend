@@ -281,17 +281,17 @@ const workbookEntries = async (
 
 // flow: gather > (media: images > thumbnails) > one workbook per type > entries
 // flow: session data > workbook > stored clips > xlsx or zip
-// A pipeline export carries one session's event log, so no datasheet crawl runs.
+// Export selected tables in one workbook.
 const buildPipelinePackage = async (
   row: ExcelExportView,
-  scope: { sessionId: number },
+  scope: { sessionId: number; sessionIds?: number[] },
   signal: AbortSignal,
   report?: ProgressReporter,
 ): Promise<BuiltPackage> => {
-  const data = await excelWorkerDeps.gatherPipeline(scope, row.organizationId);
+  const data = await excelWorkerDeps.gatherPipeline({ ...scope, projectId: row.projectId }, row.organizationId);
   const generatedAt = new Date();
   const workbookName = typeFilename("PIPELINE", generatedAt);
-  const workbook = await excelWorkerDeps.build(data.sheet, { generatedAt });
+  const workbook = await excelWorkerDeps.build(data.sheet, { generatedAt, sheets: data.sheets });
   const errors: string[] = [];
 
   if (row.media === "raw") {
@@ -302,8 +302,8 @@ const buildPipelinePackage = async (
   const entries: PackageEntry[] = [
     readmeEntry([
       `Project: ${data.projectTitle}`,
-      `Table: ${data.sheet.sheet}`,
-      `Events: ${data.sheet.rows.length}`,
+      `Tables: ${data.sheets.map((sheet) => sheet.sheet).join(", ")}`,
+      `Events: ${data.sheets.reduce((sum, sheet) => sum + sheet.rows.length, 0)}`,
       `Clips: ${data.clips.length}`,
       `Built: ${generatedAt.toISOString()}`,
     ]),
@@ -330,7 +330,7 @@ const buildPackage = async (
   signal: AbortSignal,
   report?: ProgressReporter,
 ): Promise<BuiltPackage> => {
-  // a pipeline export ships one session; its target never parses as a datasheet
+  // Pipeline targets select tables directly.
   const pipeline = pipelineScopeOf(row.targets);
   if (pipeline) return buildPipelinePackage(row, pipeline, signal, report);
 

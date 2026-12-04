@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import ExcelJS from "exceljs";
+import { writeTypeWorkbook } from "../../../src/features/excel-export/workbook";
 import { eq } from "drizzle-orm";
 
 import { appFor } from "../../helpers/app";
@@ -98,6 +100,22 @@ describe("pipeline excel export", () => {
     expect(body.data.pipeline.clipCount).toBe(0);
   });
 
+  // Every selected session becomes a sheet.
+  it("exports all selected tables and rejects cross-project targets", async () => {
+    await seedTree();
+    const first = await blankSession();
+    const second = await blankSession();
+    const data = await gatherPipelineExport({ sessionId: first, sessionIds: [first, second], projectId: 1 }, testOrgId, testDb);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(await writeTypeWorkbook(data.sheet, { sheets: data.sheets }) as unknown as ArrayBuffer);
+    expect(workbook.worksheets.map((sheet) => sheet.name)).toEqual(["Table 1", "Table 2"]);
+    const body = await (await preview([`pipeline:${first}`, `pipeline:${second}`])).json() as Body<{ pipeline: { tables: unknown[] } }>;
+    expect(body.data.pipeline.tables).toHaveLength(2);
+    await expect(gatherPipelineExport({ sessionId: first, projectId: 999 }, testOrgId, testDb)).rejects.toThrow();
+    const invalid = await preview([`pipeline:${first}`, "description:100"]);
+    expect(invalid.status).toBe(400);
+  });
+
   it("queues an export for the table", async () => {
     await seedTree();
     const sessionId = await blankSession();
@@ -191,6 +209,37 @@ describe("pipeline export worker", () => {
   });
 
   afterAll(() => resetExcelWorkerDeps());
+
+  // Worker exports every table without colliding video names.
+  it("packages multiple tables with separate clip paths", async () => {
+    await seedTree();
+    const ids = [await blankSession(), await blankSession()];
+    for (const [index, sessionId] of ids.entries()) {
+      await request(`/api/v1/pipeline/sessions/${sessionId}/events`, {
+        method: "POST",
+        body: JSON.stringify({ eventType: `Reading ${index + 1}`, kp: index }),
+      });
+      await testDb.insert(schema.pipelineClip).values({
+        sessionId, sequence: 1, originalFileName: "shift.mp4", storageStem: "stem",
+        contentType: "video/mp4", uploadStatus: "ready", fileSizeBytes: 10,
+      });
+    }
+    excelWorkerDeps.build = writeTypeWorkbook;
+    row = exportRow(ids.map((id) => `pipeline:${id}`), "raw");
+    await runExcelExport(row);
+    expect(row.status).toBe("ready");
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(stored.get(row.packageKey!)! as unknown as ArrayBuffer);
+    expect(workbook.worksheets).toHaveLength(2);
+    expect(workbook.worksheets[0]!.getCell("A2").value).toBe("Reading 1");
+    expect(workbook.worksheets[1]!.getCell("A2").value).toBe("Reading 2");
+    row = exportRow(ids.map((id) => `pipeline:${id}`), "clips");
+    await runExcelExport(row);
+    expect(row.status).toBe("ready");
+    const videos = packaged.filter((name) => name.endsWith("shift.mp4"));
+    expect(videos).toHaveLength(2);
+    expect(new Set(videos).size).toBe(2);
+  });
 
   it("ships the table as one workbook and its clips in the zip", async () => {
     await seedTree();

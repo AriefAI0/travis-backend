@@ -1,5 +1,5 @@
 import { db, type DbOrTx } from "../../db/client";
-import { notFound } from "../../lib/error";
+import { AppError, notFound } from "../../lib/error";
 import { pipelineClipObjectKey } from "../../lib/minio_storage/paths";
 import { findProjectById } from "../../db/repositories/project.repository";
 import { findResultById } from "../../db/repositories/result.repository";
@@ -25,16 +25,24 @@ const PIPELINE_COLUMNS: ExcelColumn[] = [
 export type PipelineExportData = {
   projectTitle: string;
   sheet: ExcelSheet;
+  sheets: ExcelSheet[];
   // stored clips that can go into the zip, in display order
   clips: { fileName: string; key: string }[];
 };
 
-export type PipelineExportScope = { sessionId: number };
+export type PipelineExportScope = { sessionId: number; sessionIds?: number[]; projectId?: number };
 
 // `pipeline:<id>` rides in the export's targets, so no extra column is needed.
 export const pipelineScopeOf = (targets: string[]): PipelineExportScope | null => {
-  const hit = targets.find((target) => /^pipeline:[1-9]\d*$/.test(target));
-  return hit ? { sessionId: Number(hit.split(":")[1]) } : null;
+  if (!targets.some((target) => target.startsWith("pipeline:"))) return null;
+  if (targets.some((target) => !/^pipeline:[1-9]\d*$/.test(target))) {
+    throw new AppError(400, "validation_error", "Pipeline exports accept only pipeline session targets");
+  }
+  const sessionIds = [...new Set(targets.map((target) => Number(target.split(":")[1])))];
+  if (sessionIds.some((id) => !Number.isSafeInteger(id))) {
+    throw new AppError(400, "validation_error", "Pipeline session ids must be safe integers");
+  }
+  return { sessionId: sessionIds[0]!, sessionIds };
 };
 
 // one session's event log as a sheet, plus the clips it carries
@@ -44,11 +52,27 @@ export const gatherPipelineExport = async (
   organizationId: number,
   database: DbOrTx = db,
 ): Promise<PipelineExportData> => {
+  const ids = scope.sessionIds ?? [scope.sessionId];
+  if (ids.length > 1) {
+    const tables = await Promise.all(ids.map((sessionId) =>
+      gatherPipelineExport({ sessionId, projectId: scope.projectId }, organizationId, database),
+    ));
+    return {
+      projectTitle: tables[0]!.projectTitle,
+      sheet: tables[0]!.sheet,
+      sheets: tables.flatMap((table) => table.sheets),
+      clips: tables.flatMap((table, index) => table.clips.map((clip) => ({
+        ...clip, fileName: `${ids[index]}/${clip.fileName}`,
+      }))),
+    };
+  }
   const session = await findPipelineSessionById(scope.sessionId, database);
   if (!session) throw notFound("pipeline session");
 
   const result = await findResultById(session.resultId, database);
-  if (!result) throw notFound("pipeline session");
+  if (!result || (scope.projectId !== undefined && result.projectId !== scope.projectId)) {
+    throw notFound("pipeline session");
+  }
 
   const project = await findProjectById(result.projectId, organizationId, database);
   if (!project) throw notFound("pipeline session");
@@ -68,23 +92,25 @@ export const gatherPipelineExport = async (
     },
   }));
 
+  const usedNames = new Set<string>();
   const clips = (await listPipelineClipRecordsBySessionId(session.sessionId, database))
     .filter((clip) => clip.uploadStatus === "ready" && clip.storageStem)
     .flatMap((clip) => {
       const key = pipelineClipObjectKey(clip.storageStem!, clip.clipId, clip.contentType ?? "");
-      return key ? [{ fileName: clip.originalFileName ?? `clip-${clip.clipId}`, key }] : [];
+      const original = (clip.originalFileName ?? `clip-${clip.clipId}`).split(/[\\/]/).pop() ?? "";
+      const base = original.replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^\.+$/, "") || `clip-${clip.clipId}`;
+      const fileName = usedNames.has(base.toLowerCase()) ? `${clip.clipId}-${base}` : base;
+      usedNames.add(fileName.toLowerCase());
+      return key ? [{ fileName, key }] : [];
     });
 
-  return {
-    projectTitle: project.title,
-    sheet: {
-      type: "PIPELINE",
-      sheet: session.sheetName,
-      columns: PIPELINE_COLUMNS,
-      rows,
-    },
-    clips,
+  const sheet: ExcelSheet = {
+    type: "PIPELINE",
+    sheet: session.sheetName,
+    columns: PIPELINE_COLUMNS,
+    rows,
   };
+  return { projectTitle: project.title, sheet, sheets: [sheet], clips };
 };
 
 // Postgres numeric arrives as text; an empty cell stays empty.

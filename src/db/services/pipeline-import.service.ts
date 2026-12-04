@@ -4,6 +4,8 @@ import { AppError } from "../../lib/error";
 import { db, type DbOrTx } from "../client";
 import {
   deletePipelineEventsBySessionId,
+  countPipelineEventsBySessionIds,
+  lockPipelineSessionById,
   findPipelineSessionById,
   findPipelineSessionBySheet,
   updatePipelineSessionById,
@@ -31,6 +33,9 @@ export const importPipelineSheets = async (
   caller: Caller,
   database: DbOrTx = db,
 ): Promise<PipelineImportResult> => {
+  if (input.sessionId && sheets.length !== 1) {
+    throw new AppError(400, "validation_error", "Select exactly one sheet when importing into a table");
+  }
   const resultRow = await getOrCreatePipelineResult(target, caller, database);
   if (!resultRow) throw new Error("pipeline result insert returned no row");
 
@@ -69,6 +74,15 @@ export const importPipelineSheets = async (
     // flow: begin > replace events or insert session > insert events > commit
     const sessionId = await database.transaction(async (tx) => {
       if (existing) {
+        await lockPipelineSessionById(existing.sessionId, tx);
+        const [counts] = await countPipelineEventsBySessionIds([existing.sessionId], tx);
+        if (chosen && !input.replace && (counts?.eventCount ?? 0) > 0) {
+          throw new AppError(409, "replace_required", "This table contains rows. Select Replace to import this sheet");
+        }
+        const named = await findPipelineSessionBySheet(resultRow.resultId, sheet.sheetName, tx);
+        if (named && named.sessionId !== existing.sessionId) {
+          throw new AppError(409, "session_exists", "Another table uses this sheet name. Import into that table instead");
+        }
         await deletePipelineEventsBySessionId(existing.sessionId, tx);
         await updatePipelineSessionById(
           existing.sessionId,

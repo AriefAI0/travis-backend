@@ -96,13 +96,18 @@ export const excelExportRoutes = (database?: DbOrTx) => {
     // a pipeline table answers with its own counts: no datasheet crawl runs
     const pipeline = pipelineScopeOf(targets);
     if (pipeline) {
-      const data = await gatherPipelineExport(pipeline, caller.organizationId, database);
+      const data = await gatherPipelineExport({ ...pipeline, projectId }, caller.organizationId, database);
       return ok(c, {
         pipeline: {
           sessionId: pipeline.sessionId,
           sheetName: data.sheet.sheet,
-          eventCount: data.sheet.rows.length,
+          eventCount: data.sheets.reduce((sum, sheet) => sum + sheet.rows.length, 0),
           clipCount: data.clips.length,
+          tables: data.sheets.map((sheet, index) => ({
+            sessionId: pipeline.sessionIds?.[index] ?? pipeline.sessionId,
+            sheetName: sheet.sheet,
+            eventCount: sheet.rows.length,
+          })),
         },
       });
     }
@@ -129,7 +134,7 @@ export const excelExportRoutes = (database?: DbOrTx) => {
     const { types, targets, media, name } = await parseBody(c, excelCreateSchema);
     // the selection is validated here, so a bad key fails before the row exists
     const pipeline = pipelineScopeOf(targets);
-    if (pipeline) await gatherPipelineExport(pipeline, caller.organizationId, database);
+    if (pipeline) await gatherPipelineExport({ ...pipeline, projectId }, caller.organizationId, database);
     else parseDatasheetTargets(targets);
 
     const row = await createExcelExport(

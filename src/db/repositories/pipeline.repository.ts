@@ -32,6 +32,11 @@ export const findPipelineSessionById = async (
     where: eq(pipelineSession.sessionId, sessionId),
   })) ?? null;
 
+// Block concurrent event inserts during replacement.
+export const lockPipelineSessionById = async (sessionId: number, database: DbOrTx) =>
+  database.select().from(pipelineSession)
+    .where(eq(pipelineSession.sessionId, sessionId)).for("update");
+
 // re-import guard: one sheet per result
 export const findPipelineSessionBySheet = async (
   resultId: number,

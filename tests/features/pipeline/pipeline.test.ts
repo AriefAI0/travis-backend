@@ -185,6 +185,32 @@ describe("pipeline import", () => {
     expect(sessions.data.sessions[0].sheetName).toBe("V001R");
   });
 
+  // Replacement consent protects manual rows and clips.
+  it("preserves manual rows unless replacement is explicit", async () => {
+    const blank = await json(await app.request("/api/v1/pipeline/sessions", {
+      method: "POST",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ descriptionId: DESCRIPTION_ID }),
+    }));
+    const sessionId = blank.data.sessionId;
+    await app.request(`/api/v1/pipeline/sessions/${sessionId}/events`, {
+      method: "POST",
+      headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ eventType: "Manual", kp: 2 }),
+    });
+    await testDb.insert(schema.pipelineClip).values({ sessionId, sequence: 1, originalFileName: "shift.mp4" });
+    const workbook = await makeWorkbook(EVENT_ROWS);
+    const rejected = await importWorkbook(workbook, { sessionId: String(sessionId) });
+    expect(rejected.status).toBe(409);
+    const unchanged = await json(await app.request(`/api/v1/pipeline/sessions/${sessionId}`, { headers: bearer(token) }));
+    expect(unchanged.data.events[0].eventType).toBe("Manual");
+    const accepted = await importWorkbook(workbook, { sessionId: String(sessionId), replace: "true" });
+    expect(accepted.status).toBe(200);
+    const detail = await json(await app.request(`/api/v1/pipeline/sessions/${sessionId}`, { headers: bearer(token) }));
+    expect(detail.data.events).toHaveLength(3);
+    expect(detail.data.clips).toHaveLength(1);
+  });
+
   // one table holds one sheet, so extra sheets are a client mistake
   it("rejects a workbook with two event sheets", async () => {
     const workbook = new ExcelJS.Workbook();
