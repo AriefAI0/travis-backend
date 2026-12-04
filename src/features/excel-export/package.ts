@@ -5,7 +5,7 @@
 // compressed, and STORE keeps the zip buildable at a flat memory cost.
 // flow: entries > yazl stream > counted > putObject (multipart, partSize)
 
-import { Readable, Transform } from "node:stream";
+import { Readable, PassThrough, Transform } from "node:stream";
 
 import yazl from "yazl";
 
@@ -68,6 +68,23 @@ export const textEntry = (name: string, body: string): PackageEntry => ({
 export const fileEntry = (name: string, path: string): PackageEntry => ({
   name,
   open: () => Readable.from(Bun.file(path).stream()),
+});
+
+// A stored object as a zip entry; the download starts when the zip reaches it.
+export const objectEntry = (name: string, key: string): PackageEntry => ({
+  name,
+  open: () => {
+    const out = new PassThrough();
+    void packager()
+      .getObject(env.BUCKET_MEDIA, key)
+      .then((stream) => {
+        const source = stream as unknown as Readable;
+        source.on("error", (error: Error) => out.destroy(error));
+        source.pipe(out);
+      })
+      .catch((error: Error) => out.destroy(error));
+    return out;
+  },
 });
 
 // flow: zip file > add each entry as a stream > upload > count the bytes

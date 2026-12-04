@@ -1768,9 +1768,15 @@ export const excelTypes = [
 
 export const excelMediaLevels = ["raw", "images", "clips"] as const;
 
+// Same selection shape as a datasheet, plus one pipeline table: the session id.
+const excelTargetSchema = z.union([
+  datasheetTargetSchema,
+  z.string().regex(/^pipeline:[1-9]\d*$/),
+]);
+
 // Same selection shape as a datasheet: ticked tree rows, never result ids.
 export const excelPreviewSchema = z.object({
-  targets: z.array(datasheetTargetSchema).min(1).max(2000),
+  targets: z.array(excelTargetSchema).min(1).max(2000),
   types: z.array(z.enum(excelTypes)).min(1),
 });
 
