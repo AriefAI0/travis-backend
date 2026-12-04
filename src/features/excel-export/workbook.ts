@@ -130,6 +130,7 @@ const addDataSheet = (
     columns.forEach((column, index) => {
       const cell = added.getCell(index + 1);
       if (column.type === "date" && cell.value instanceof Date) cell.numFmt = DATE_FMT;
+      if (column.numFmt) cell.numFmt = column.numFmt;
     });
   }
 

@@ -12,14 +12,14 @@ import type { ExcelColumn, ExcelRow, ExcelSheet } from "../../db/services/excel-
 
 // The fixed pipeline columns the app shows, in the same order.
 const PIPELINE_COLUMNS: ExcelColumn[] = [
-  { key: "event_type", label: "Event Type", type: "text" },
-  { key: "kp", label: "KP", type: "number" },
-  { key: "event_at", label: "Time", type: "date" },
-  { key: "easting", label: "Easting", type: "number" },
-  { key: "northing", label: "Northing", type: "number" },
-  { key: "cp_mv", label: "CP (mV)", type: "number" },
-  { key: "comment", label: "Comment", type: "text" },
-  { key: "task_code", label: "Task Code", type: "text" },
+  { key: "start_time", label: "start_time", type: "number", numFmt: "hh:mm:ss" },
+  { key: "event_type", label: "event", type: "text" },
+  { key: "comment", label: "comment", type: "text" },
+  { key: "kp", label: "kp_km", type: "number", numFmt: "0.000" },
+  { key: "easting", label: "easting_m", type: "number", numFmt: "0.00" },
+  { key: "northing", label: "northing_m", type: "number", numFmt: "0.00" },
+  { key: "video_timestamp", label: "video_timestamp", type: "number", numFmt: "[h]:mm:ss" },
+  { key: "remarks", label: "remarks", type: "text" },
 ];
 
 export type PipelineExportData = {
@@ -83,7 +83,9 @@ export const gatherPipelineExport = async (
     cells: {
       event_type: event.eventType,
       kp: numericOrNull(event.kp),
-      event_at: event.eventAt,
+      start_time: event.startTime === null ? null : event.startTime.split(":").reduce((seconds, value) => seconds * 60 + Number(value), 0) / 86400,
+      video_timestamp: event.videoTimestampSec === null ? null : event.videoTimestampSec / 86400,
+      remarks: event.remarks,
       easting: numericOrNull(event.easting),
       northing: numericOrNull(event.northing),
       cp_mv: event.cpMv,

@@ -1,4 +1,4 @@
-import { pgTable, pgEnum, foreignKey, text, numeric, integer, serial, bigint, boolean, doublePrecision, timestamp, uuid, date, primaryKey, index, unique, uniqueIndex, check, jsonb,} from "drizzle-orm/pg-core";
+import { pgTable, pgEnum, foreignKey, text, numeric, integer, serial, bigint, boolean, doublePrecision, timestamp, time, uuid, date, primaryKey, index, unique, uniqueIndex, check, jsonb,} from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 /* =================== ENUMERATIONS =================== */
@@ -1783,6 +1783,9 @@ export const pipelineEvent = pgTable(
     // free string, no enum: logs carry 20+ types incl. free-text remarks
     eventType: text("event_type").notNull(),
     eventAt: timestamp("event_at", { withTimezone: true, mode: "date" }),
+    startTime: time("start_time", { precision: 0 }),
+    videoTimestampSec: integer("video_timestamp_sec"),
+    remarks: text("remarks").notNull().default(""),
     kp: numeric("kp", { precision: 12, scale: 3 }),
     easting: numeric("easting", { precision: 12, scale: 3 }),
     northing: numeric("northing", { precision: 12, scale: 3 }),
@@ -1797,6 +1800,7 @@ export const pipelineEvent = pgTable(
     ...updatedAt,
   },
   (table) => ({
+    videoTimestampNonnegative: check("pipeline_event_video_timestamp_nonnegative", sql`${table.videoTimestampSec} >= 0`),
     idxPipelineEventRow: index("idx_pipeline_event_session_row").on(
       table.sessionId,
       table.rowIndex

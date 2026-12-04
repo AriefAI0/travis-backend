@@ -1897,6 +1897,9 @@ export const pipelineEventInputSchema = z
   .object({
     eventType: z.string().trim().min(1).max(120),
     eventAt: z.coerce.date().nullish(),
+    startTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/).nullish(),
+    videoTimestampSec: z.number().int().min(0).max(2147483647).nullish(),
+    remarks: z.string().max(2000).optional(),
     kp: z.coerce.number().nullish(),
     easting: z.coerce.number().nullish(),
     northing: z.coerce.number().nullish(),

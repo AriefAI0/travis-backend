@@ -6,6 +6,9 @@ import { AppError } from "../../lib/error";
 export type ParsedPipelineEvent = {
   eventType: string;
   eventAt: Date | null;
+  startTime: string | null;
+  videoTimestampSec: number | null;
+  remarks: string;
   kp: string | null;
   easting: string | null;
   northing: string | null;
@@ -38,14 +41,16 @@ export type PipelineImportWarning =
 
 // column key > header matcher, in match order
 const COLUMNS: [keyof ParsedColumns, RegExp][] = [
-  ["eventAt", /^start\s*time/i],
-  ["eventType", /^event$/i],
+  ["eventAt", /^(?:start[\s_]*time|time(?:\s*\(UTC\))?)$/i],
+  ["eventType", /^event(?:[\s_]*type)?$/i],
   ["comment", /^comment/i],
-  ["kp", /^kp$/i],
+  ["kp", /^kp(?:_km|\s*\(km\))?$/i],
   ["easting", /^easting/i],
   ["northing", /^northing/i],
   ["taskCode", /^task\s*code/i],
   ["cpMv", /^cp\b/i],
+  ["videoTimestampSec", /^video[\s_]*timestamp$/i],
+  ["remarks", /^remarks$/i],
 ];
 
 type ParsedColumns = {
@@ -57,18 +62,22 @@ type ParsedColumns = {
   northing: number;
   taskCode: number;
   cpMv: number;
+  videoTimestampSec: number;
+  remarks: number;
 };
 
 // fallback: the workbook layout when no header row survives
 const DEFAULT_COLUMNS: ParsedColumns = {
-  eventAt: 0,
-  eventType: 1,
-  comment: 2,
-  kp: 3,
-  easting: 4,
-  northing: 5,
-  taskCode: 9,
-  cpMv: 10,
+  eventAt: 1,
+  eventType: 2,
+  comment: 3,
+  kp: 4,
+  easting: 5,
+  northing: 6,
+  taskCode: 10,
+  cpMv: 11,
+  videoTimestampSec: 7,
+  remarks: 8,
 };
 
 // span and bend pairs: opener regex > family
@@ -141,6 +150,27 @@ const cellDate = (cell: ExcelJS.Cell | undefined): Date | null => {
   return null;
 };
 
+// Excel clocks and durations become whole seconds.
+const cellSeconds = (cell: ExcelJS.Cell | undefined, duration: boolean): number | null => {
+  let raw = cell?.value;
+  if (raw && typeof raw === "object" && "result" in raw) raw = raw.result as ExcelJS.CellValue;
+  let seconds: number;
+  if (raw instanceof Date) {
+    seconds = duration
+      ? Math.round((raw.getTime() - Date.UTC(1899, 11, 30)) / 1000)
+      : raw.getUTCHours() * 3600 + raw.getUTCMinutes() * 60 + raw.getUTCSeconds();
+  } else if (typeof raw === "number") {
+    seconds = Math.round((duration ? raw : raw % 1) * 86400);
+  } else {
+    const match = /^(\d+):([0-5]\d)(?::([0-5]\d))?$/.exec(cellText(cell));
+    if (!match) return null;
+    seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3] ?? 0);
+  }
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 2147483647) return null;
+  if (!duration && seconds >= 86400) return null;
+  return seconds;
+};
+
 // numeric column > string with 3 decimals
 const kpText = (cell: ExcelJS.Cell | undefined, min: number, max: number): string | null => {
   const value = cellNumber(cell);
@@ -164,7 +194,10 @@ const readHeader = (row: ExcelJS.Row): ParsedColumns | null => {
   });
 
   if (found.eventType === undefined || found.kp === undefined) return null;
-  return { ...DEFAULT_COLUMNS, ...found };
+  // Missing optional columns must not read neighbors.
+  return Object.fromEntries(
+    Object.keys(DEFAULT_COLUMNS).map((key) => [key, found[key as keyof ParsedColumns] ?? -1]),
+  ) as ParsedColumns;
 };
 
 // title row > direction, KP range and date; everything optional
@@ -197,11 +230,12 @@ const pairEvents = (
   const open = new Map<string, number[]>();
 
   for (const [index, event] of events.entries()) {
-    const opener = OPENERS.find(([matcher]) => matcher.test(event.eventType));
+    const normalizedType = event.eventType.toUpperCase();
+    const opener = OPENERS.find(([matcher]) => matcher.test(normalizedType));
     if (opener) {
       const stack = open.get(opener[1]) ?? [];
       // a bend centre belongs to the bend already open, it does not open one
-      const isCentre = /^CENTER/.test(event.eventType);
+      const isCentre = /^CENTER/.test(normalizedType);
       if (!isCentre || stack.length === 0) {
         stack.push(index);
         open.set(opener[1], stack);
@@ -209,7 +243,7 @@ const pairEvents = (
       continue;
     }
 
-    const closer = CLOSERS.find(([matcher]) => matcher.test(event.eventType));
+    const closer = CLOSERS.find(([matcher]) => matcher.test(normalizedType));
     if (!closer) continue;
 
     const stack = open.get(closer[1]) ?? [];
@@ -290,8 +324,10 @@ const parseSheet = (sheet: ExcelJS.Worksheet): ParsedPipelineSheet => {
   // flow: each row > cells > event row, blank rows skipped silently
   for (let number = firstDataRow; number <= sheet.rowCount; number += 1) {
     const row = sheet.getRow(number);
-    const eventType = cellText(row.getCell(columns.eventType)).toUpperCase().replace(/\s+/g, " ").trim();
-    const kp = kpText(row.getCell(columns.kp), -1, 10_000);
+    // Read only columns present in this worksheet.
+    const cell = (key: keyof ParsedColumns) => columns[key] > 0 ? row.getCell(columns[key]) : undefined;
+    const eventType = cellText(cell("eventType")).replace(/\s+/g, " ").trim();
+    const kp = kpText(cell("kp"), -1, 10_000);
 
     if (!eventType) {
       // a KP without an event is a dropped row the operator should see
@@ -299,16 +335,21 @@ const parseSheet = (sheet: ExcelJS.Worksheet): ParsedPipelineSheet => {
       continue;
     }
 
-    const cpMv = cellNumber(row.getCell(columns.cpMv));
+    const cpMv = cellNumber(cell("cpMv"));
+    const startSeconds = cellSeconds(cell("eventAt"), false);
+    const clock = startSeconds === null ? null : new Date(startSeconds * 1000).toISOString().slice(11, 19);
 
     events.push({
       eventType,
-      eventAt: cellDate(row.getCell(columns.eventAt)),
+      eventAt: null,
+      startTime: clock,
+      videoTimestampSec: cellSeconds(cell("videoTimestampSec"), true),
+      remarks: cellText(cell("remarks")),
       kp,
-      easting: kpText(row.getCell(columns.easting), -1_000_000, 1_000_000),
-      northing: kpText(row.getCell(columns.northing), -1_000_000, 1_000_000),
-      comment: cellText(row.getCell(columns.comment)),
-      taskCode: cellText(row.getCell(columns.taskCode)) || null,
+      easting: kpText(cell("easting"), -1_000_000, 1_000_000),
+      northing: kpText(cell("northing"), -1_000_000, 1_000_000),
+      comment: cellText(cell("comment")),
+      taskCode: cellText(cell("taskCode")) || null,
       cpMv: cpMv === null ? null : Math.round(cpMv),
     });
   }

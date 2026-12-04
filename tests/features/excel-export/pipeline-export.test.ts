@@ -21,6 +21,7 @@ import {
 } from "../../../src/features/excel-export/worker";
 import type { ExcelExportRow } from "../../../src/db/repositories/excel-export.repository";
 import { gatherPipelineExport } from "../../../src/features/excel-export/pipeline-export";
+import { parsePipelineWorkbook } from "../../../src/features/pipeline/parse-sheet";
 import * as schema from "../../../src/db/schema";
 
 // a pipeline export rides the excel surface: one table, its events and clips
@@ -217,7 +218,7 @@ describe("pipeline export worker", () => {
     for (const [index, sessionId] of ids.entries()) {
       await request(`/api/v1/pipeline/sessions/${sessionId}/events`, {
         method: "POST",
-        body: JSON.stringify({ eventType: `Reading ${index + 1}`, kp: index }),
+        body: JSON.stringify({ eventType: `Reading ${index + 1}`, kp: index, startTime: "20:36:17", videoTimestampSec: 90000, remarks: "note" }),
       });
       await testDb.insert(schema.pipelineClip).values({
         sessionId, sequence: 1, originalFileName: "shift.mp4", storageStem: "stem",
@@ -231,8 +232,20 @@ describe("pipeline export worker", () => {
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(stored.get(row.packageKey!)! as unknown as ArrayBuffer);
     expect(workbook.worksheets).toHaveLength(2);
-    expect(workbook.worksheets[0]!.getCell("A2").value).toBe("Reading 1");
-    expect(workbook.worksheets[1]!.getCell("A2").value).toBe("Reading 2");
+    const first = workbook.worksheets[0]!;
+    expect(first.getRow(1).values).toEqual([undefined, "start_time", "event", "comment", "kp_km", "easting_m", "northing_m", "video_timestamp", "remarks"]);
+    expect((first.getCell("A2").value as Date).toISOString()).toBe("1899-12-30T20:36:17.000Z");
+    expect(first.getCell("A2").numFmt).toBe("hh:mm:ss");
+    expect((first.getCell("G2").value as Date).toISOString()).toBe("1899-12-31T01:00:00.000Z");
+    expect(first.getCell("G2").numFmt).toBe("[h]:mm:ss");
+    expect(first.getCell("H2").value).toBe("note");
+    const roundTrip = new ExcelJS.Workbook();
+    await roundTrip.xlsx.load(stored.get(row.packageKey!)! as unknown as ArrayBuffer);
+    roundTrip.removeWorksheet(roundTrip.worksheets[1]!.id);
+    const parsed = await parsePipelineWorkbook(Buffer.from(await roundTrip.xlsx.writeBuffer()));
+    expect(parsed[0]!.events[0]).toMatchObject({ startTime: "20:36:17", eventType: "Reading 1", videoTimestampSec: 90000, remarks: "note", kp: "0.000" });
+    expect(workbook.worksheets[0]!.getCell("B2").value).toBe("Reading 1");
+    expect(workbook.worksheets[1]!.getCell("B2").value).toBe("Reading 2");
     row = exportRow(ids.map((id) => `pipeline:${id}`), "clips");
     await runExcelExport(row);
     expect(row.status).toBe("ready");

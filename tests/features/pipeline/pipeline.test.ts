@@ -262,18 +262,36 @@ describe("pipeline events", () => {
     const added = await app.request(`/api/v1/pipeline/sessions/${sessionId}/events`, {
       method: "POST",
       headers: { ...bearer(token), "content-type": "application/json" },
-      body: JSON.stringify({ eventType: "Debris", kp: 0.45, comment: "small debris" }),
+      body: JSON.stringify({ eventType: "Debris", kp: 0.45, comment: "small debris", startTime: "20:36:17", videoTimestampSec: 90000, remarks: "note\nsecond line" }),
     });
     const created = await json(added);
     expect(added.status).toBe(201);
     expect(created.data.rowIndex).toBe(3);
+    expect(created.data).toMatchObject({ startTime: "20:36:17", videoTimestampSec: 90000, remarks: "note\nsecond line" });
 
     const edited = await app.request(`/api/v1/pipeline/events/${created.data.eventId}`, {
       method: "PATCH",
       headers: { ...bearer(token), "content-type": "application/json" },
-      body: JSON.stringify({ eventType: "Debris removed", kp: 0.46 }),
+      body: JSON.stringify({ eventType: "Debris removed", kp: 0.46, startTime: "00:00:00", videoTimestampSec: 0, remarks: "" }),
     });
-    expect((await json(edited)).data.eventType).toBe("Debris removed");
+    expect((await json(edited)).data).toMatchObject({ eventType: "Debris removed", startTime: "00:00:00", videoTimestampSec: 0, remarks: "" });
+    for (const input of [{ startTime: "24:00:00" }, { videoTimestampSec: -1 }, { videoTimestampSec: 1.5 }]) {
+      const rejected = await app.request(`/api/v1/pipeline/events/${created.data.eventId}`, {
+        method: "PATCH", headers: { ...bearer(token), "content-type": "application/json" }, body: JSON.stringify(input),
+      });
+      expect(rejected.status).toBe(400);
+    }
+
+    const legacy = await app.request(`/api/v1/pipeline/events/${created.data.eventId}`, {
+      method: "PATCH", headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ eventAt: "2026-12-04T12:34:56Z" }),
+    });
+    expect((await json(legacy)).data).toMatchObject({ eventAt: "2026-12-04T12:34:56.000Z", startTime: "12:34:56" });
+    const cleared = await app.request(`/api/v1/pipeline/events/${created.data.eventId}`, {
+      method: "PATCH", headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ eventAt: "2026-12-04T12:34:56Z", startTime: null, videoTimestampSec: null }),
+    });
+    expect((await json(cleared)).data).toMatchObject({ startTime: null, videoTimestampSec: null });
 
     const removed = await app.request(`/api/v1/pipeline/events/${created.data.eventId}`, {
       method: "DELETE",

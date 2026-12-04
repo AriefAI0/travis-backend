@@ -58,6 +58,9 @@ export type PipelineEventView = {
   rowIndex: number;
   eventType: string;
   eventAt: string | null;
+  startTime: string | null;
+  videoTimestampSec: number | null;
+  remarks: string;
   kp: string | null;
   easting: string | null;
   northing: string | null;
@@ -122,6 +125,9 @@ export const toEventView = (event: PipelineEventRow): PipelineEventView => ({
   rowIndex: event.rowIndex,
   eventType: event.eventType,
   eventAt: event.eventAt?.toISOString() ?? null,
+  startTime: event.startTime,
+  videoTimestampSec: event.videoTimestampSec,
+  remarks: event.remarks,
   kp: event.kp,
   easting: event.easting,
   northing: event.northing,
@@ -201,6 +207,9 @@ export const addPipelineEvents = async (
   events: {
     eventType: string;
     eventAt: Date | null;
+    startTime?: string | null;
+    videoTimestampSec?: number | null;
+    remarks?: string;
     kp: string | null;
     easting: string | null;
     northing: string | null;
@@ -218,6 +227,9 @@ export const addPipelineEvents = async (
       rowIndex: index,
       eventType: event.eventType,
       eventAt: event.eventAt,
+      startTime: event.startTime ?? event.eventAt?.toISOString().slice(11, 19) ?? null,
+      videoTimestampSec: event.videoTimestampSec ?? null,
+      remarks: event.remarks ?? "",
       kp: event.kp,
       easting: event.easting,
       northing: event.northing,
@@ -396,6 +408,9 @@ export const removePipelineSession = async (
 export type PipelineEventInput = {
   eventType?: string;
   eventAt?: Date | null;
+  startTime?: string | null;
+  videoTimestampSec?: number | null;
+  remarks?: string;
   kp?: number | null;
   easting?: number | null;
   northing?: number | null;
@@ -429,6 +444,9 @@ export const addPipelineEvent = async (
         rowIndex,
         eventType: input.eventType,
         eventAt: input.eventAt ?? null,
+        startTime: input.startTime !== undefined ? input.startTime : input.eventAt?.toISOString().slice(11, 19) ?? null,
+        videoTimestampSec: input.videoTimestampSec ?? null,
+        remarks: input.remarks ?? "",
         kp: numericText(input.kp) ?? null,
         easting: numericText(input.easting) ?? null,
         northing: numericText(input.northing) ?? null,
@@ -473,6 +491,9 @@ export const editPipelineEvent = async (
     {
       eventType: input.eventType,
       eventAt: input.eventAt,
+      startTime: input.startTime !== undefined ? input.startTime : input.eventAt === null ? null : input.eventAt?.toISOString().slice(11, 19),
+      videoTimestampSec: input.videoTimestampSec,
+      remarks: input.remarks,
       kp: numericText(input.kp),
       easting: numericText(input.easting),
       northing: numericText(input.northing),
