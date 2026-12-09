@@ -31,6 +31,7 @@ export const startClipExportRecord = async (
     .values({ clipId, status: "processing", startedAt: new Date() })
     .onConflictDoUpdate({
       target: clipExportJob.clipId,
+      setWhere: eq(clipExportJob.status, "failed"),
       set: {
         status: "processing",
         progress: 0,

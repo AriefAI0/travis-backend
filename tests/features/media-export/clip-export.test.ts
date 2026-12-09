@@ -101,14 +101,17 @@ describe("clip export jobs", () => {
   });
 
   it("reuses one job row for repeated requests", async () => {
-    const first = await startClipExport(7, testDb);
-    const second = await startClipExport(7, testDb);
+    const [first, second] = await Promise.all([
+      startClipExport(7, testDb),
+      startClipExport(7, testDb),
+    ]);
     expect(second.jobId).toBe(first.jobId);
 
     await Bun.sleep(100);
     const row = await findClipExportByClipId(7, testDb);
     expect(row?.jobId).toBe(first.jobId);
     expect(row?.status).toBe("ready");
+    expect(clipExportDeps.mergeClip).toHaveBeenCalledTimes(1);
   });
 
   it("persists merge progress in the export state", async () => {
@@ -218,7 +221,10 @@ describe("clip export jobs", () => {
     };
     const first = await startClipExportRecord(7, testDb);
     await runClipExport(first!.jobId, testDb);
-    const other = await startClipExportRecord(7, testDb);
+    await testDb.insert(schema.videoClip).values({
+      clipId: 8, resultId: 5001, sessionId: 101, startOffsetMs: 0, endOffsetMs: 30_000,
+    });
+    const other = await startClipExportRecord(8, testDb);
     await runClipExport(other!.jobId, testDb);
 
     expect(seen[0]).toBe(`/tmp/clip-export-${first!.jobId}`);

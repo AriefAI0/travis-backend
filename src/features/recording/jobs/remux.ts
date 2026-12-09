@@ -4,11 +4,12 @@
 // final sequence, then the contiguous prefix. Every fetched segment is checked
 // against its stored sha256 and size, so a truncated GET never reaches ffmpeg.
 // The ladder falls back one step at a time and never reports a silent failure.
-// flow: ingest > segments > cache > statfs > fetch > copy concat > gate >
-//       split > re-encode > cache store
+// flow: ingest > segments > cache > fetch > stream copy > encode > store
 
 import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, rm, stat, statfs } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 
 import { env } from "../../../config/env";
@@ -51,7 +52,7 @@ export type RemuxResult = {
   sizeBytes: number;
   durationMs: number;
   // the ladder step that produced the file, for the log
-  step: "cache" | "copy" | "split" | "encode" | null;
+  step: "cache" | "copy" | "encode" | null;
   error: string | null;
 };
 
@@ -90,9 +91,7 @@ const defaultDeps: RemuxDeps = {
     })),
   fetchSegment: async (objectKey, destination) => {
     const stream = await minio.getObject(env.BUCKET_MEDIA, objectKey);
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) chunks.push(chunk as Buffer);
-    await Bun.write(destination, Buffer.concat(chunks));
+    await pipeline(stream, createWriteStream(destination));
   },
   runFfmpeg: runFfmpegBounded,
   probeDuration: (file) => probeDurationSeconds(file),
@@ -104,8 +103,8 @@ const defaultDeps: RemuxDeps = {
   cacheStore: storeClipCache,
   cacheDrop: dropClipCache,
   putObject: async (key, file) => {
-    const body = Buffer.from(await Bun.file(file).arrayBuffer());
-    await minio.putObject(env.BUCKET_MEDIA, key, body, body.length, {
+    const size = (await stat(file)).size;
+    await minio.putObject(env.BUCKET_MEDIA, key, createReadStream(file), size, {
       "Content-Type": "video/x-matroska",
     });
   },
@@ -118,8 +117,12 @@ export const resetRemuxDeps = () => Object.assign(remuxDeps, defaultDeps);
 const timeoutFor = (durationMs: number, perMinuteMs: number) =>
   Math.max(MIN_TIMEOUT_MS, Math.ceil((durationMs / 60_000) * perMinuteMs));
 
-const sha256Of = async (file: string) =>
-  createHash("sha256").update(Buffer.from(await Bun.file(file).arrayBuffer())).digest("hex");
+// Hash the segment without buffering it.
+const sha256Of = async (file: string) => {
+  const hash = createHash("sha256");
+  for await (const chunk of Bun.file(file).stream()) hash.update(chunk);
+  return hash.digest("hex");
+};
 
 // flow: fetch > sha256 + size check > retry on mismatch > drop on final failure
 const fetchWithCheck = async (
@@ -152,30 +155,44 @@ const fetchWithCheck = async (
   return false;
 };
 
-// Join the .ts files byte for byte, then remux without touching the codec.
-const copyConcat = async (
-  files: string[],
-  joinedTs: string,
+// Read the segments directly and report muxed time.
+const runConcat = async (
+  listFile: string,
   target: string,
   durationMs: number,
   deps: RemuxDeps,
+  encode: boolean,
   signal?: AbortSignal,
+  onProgress?: (percent: number) => void | Promise<void>,
 ) => {
-  const sink = Bun.file(joinedTs).writer();
-  for (const file of files) {
-    for await (const chunk of Bun.file(file).stream()) sink.write(chunk);
-  }
-  await sink.end();
-
+  const [start, end] = encode ? [80, 94] : [50, 80];
+  const codecs = encode
+    ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-c:a", "aac"]
+    : ["-c", "copy"];
+  let progress = Promise.resolve();
+  let latest = start;
   return deps.runFfmpeg(
     env.FFMPEG_PATH,
-    ["-y", "-v", "warning", "-i", joinedTs, "-c", "copy", target],
-    timeoutFor(durationMs, COPY_TIMEOUT_PER_MINUTE_MS),
-    { signal },
-  );
+    ["-y", "-v", "warning", "-nostats", "-fflags", "+genpts", "-f", "concat", "-safe", "1", "-i", listFile,
+      "-avoid_negative_ts", "make_zero", ...codecs, "-progress", "pipe:1", target],
+    timeoutFor(durationMs, encode ? ENCODE_TIMEOUT_PER_MINUTE_MS : COPY_TIMEOUT_PER_MINUTE_MS),
+    {
+      signal,
+      onStdout: (line) => {
+        const match = /^out_time_(?:ms|us)=(\d+)$/.exec(line);
+        if (!onProgress || !match || durationMs <= 0) return;
+        const value = Math.floor(start + Math.min(1, Number(match[1]) / 1000 / durationMs) * (end - start));
+        if (value <= latest) return;
+        latest = value;
+        progress = progress.then(() => onProgress(value)).catch((error) => {
+          log.warn("clip progress write failed", { err: String(error) });
+        });
+      },
+    },
+  ).finally(() => progress);
 };
 
-// The gate: the file must decode and its duration must match the segment sum.
+// Check the container duration against the segment sum.
 const passesGate = async (file: string, expectedMs: number, deps: RemuxDeps) => {
   const duration = await deps.probeDuration(file);
   if (duration === null) return { ok: false, durationMs: 0 };
@@ -194,7 +211,7 @@ const empty = (status: RemuxStatus, error: string | null = null): RemuxResult =>
   error,
 });
 
-// flow: cache > space > fetch > copy > gate > split > encode > store
+// flow: cache > space > fetch > copy > gate > encode > store
 export const mergeClip = async (
   clipId: number,
   scratchRoot: string,
@@ -254,65 +271,38 @@ export const mergeClip = async (
         return empty("partial", `segment ${segment.sequence} never arrived`);
       }
       files.push(destination);
+      await options.onProgress?.(((index + 1) / segments.length) * 50);
     }
 
     const target = path.join(directory, "clip.mkv");
-    const joined = path.join(directory, "joined.ts");
-    await copyConcat(files, joined, target, durationMs, deps, signal);
-
+    const listFile = path.join(directory, "segments.txt");
+    // Safe mode accepts these generated sibling names.
+    await Bun.write(listFile, files.map((file) => `file ${path.basename(file)}\n`).join(""));
     let step: RemuxResult["step"] = "copy";
-    let gated = await passesGate(target, durationMs, deps);
-
-    // a second timeline in one file: split at the seam and copy each half
-    if (!gated.ok) {
-      const half = Math.max(1, Math.floor(files.length / 2));
-      const firstTs = path.join(directory, "part-a.ts");
-      const secondTs = path.join(directory, "part-b.ts");
-      await copyConcat(files.slice(0, half), firstTs, path.join(directory, "part-a.mkv"), durationMs / 2, deps, signal);
-      await copyConcat(files.slice(half), secondTs, path.join(directory, "part-b.mkv"), durationMs / 2, deps, signal);
-
-      await deps.runFfmpeg(
-        env.FFMPEG_PATH,
-        [
-          "-y", "-v", "warning",
-          "-i", path.join(directory, "part-a.mkv"),
-          "-i", path.join(directory, "part-b.mkv"),
-          "-c", "copy",
-          target,
-        ],
-        timeoutFor(durationMs, COPY_TIMEOUT_PER_MINUTE_MS),
-        { signal },
-      );
-
-      step = "split";
-      gated = await passesGate(target, durationMs, deps);
+    let gated = { ok: false, durationMs: 0 };
+    try {
+      const copied = await runConcat(listFile, target, durationMs, deps, false, signal, options.onProgress);
+      if (!copied.nonMonotonous) gated = await passesGate(target, durationMs, deps);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      log.warn("clip stream copy failed", { clipId, err: String(error) });
     }
 
-    // last resort: re-encode. Slower, but it always produces a playable file.
+    // Re-encode if stream copy cannot pass the gate.
     if (!gated.ok) {
-      const encoded = path.join(directory, "encoded.mkv");
-      await deps.runFfmpeg(
-        env.FFMPEG_PATH,
-        [
-          "-y", "-v", "warning",
-          "-i", joined,
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2",
-          "-c:a", "aac",
-          encoded,
-        ],
-        timeoutFor(durationMs, ENCODE_TIMEOUT_PER_MINUTE_MS),
-        { signal },
-      );
-      await Bun.write(target, Bun.file(encoded));
+      await options.onProgress?.(80);
+      const encoded = await runConcat(listFile, target, durationMs, deps, true, signal, options.onProgress);
       step = "encode";
-      gated = await passesGate(target, durationMs, deps);
+      if (!encoded.nonMonotonous) gated = await passesGate(target, durationMs, deps);
     }
 
     if (!gated.ok) return empty("failed", "no ladder step produced a playable file");
 
+    await options.onProgress?.(95);
     const sizeBytes = (await stat(target)).size;
     const key = `${ingest.keyPrefix}/exports/merged-${segments.length}.mkv`;
     await deps.putObject(key, target);
+    await options.onProgress?.(99);
 
     // an open or gapped ingest is not a whole clip, so it never enters the cache
     if (!open && !gapped) {

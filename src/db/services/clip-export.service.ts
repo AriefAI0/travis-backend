@@ -70,7 +70,7 @@ export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   error: row.error,
   startedAt: row.startedAt.toISOString(),
   finishedAt: row.finishedAt?.toISOString() ?? null,
-  progress: row.progress,
+  progress: row.status === "ready" ? 100 : row.progress,
 });
 
 // flow: claim row > merge > ready or failed > remove this job's scratch only
@@ -79,7 +79,7 @@ export const runClipExport = async (
   database?: DbOrTx,
 ): Promise<ClipExportRow | null> => {
   const job = await findClipExportById(jobId, database);
-  if (!job || job.status === "ready") return job;
+  if (!job || job.status !== "processing") return job;
 
   const scratch = clipExportDeps.scratchRoot(jobId);
   try {
@@ -130,7 +130,19 @@ export const runClipExport = async (
   }
 };
 
-// A ready job keeps its object; a failed job retries the same row.
+// ponytail: one worker per app process. Add DB leases before scaling replicas.
+let exportTail = Promise.resolve();
+
+// Give one export at a time the worker slot.
+const enqueueClipExport = (jobId: number, database?: DbOrTx) => {
+  exportTail = exportTail.then(async () => {
+    await runClipExport(jobId, database);
+  }).catch((error) => {
+    log.error("clip export worker error", { jobId, err: String(error) });
+  });
+};
+
+// A ready job keeps its object. A failed job retries the same row.
 export const startClipExport = async (
   clipId: number,
   database?: DbOrTx,
@@ -141,15 +153,19 @@ export const startClipExport = async (
   }
 
   const job = await startClipExportRecord(clipId, database);
-  if (!job) throw new Error(`failed to start clip export for ${clipId}`);
-  void runClipExport(job.jobId, database);
-  return job;
+  if (job) {
+    enqueueClipExport(job.jobId, database);
+    return job;
+  }
+  const concurrent = await findClipExportByClipId(clipId, database);
+  if (!concurrent) throw new Error(`failed to start clip export for ${clipId}`);
+  return concurrent;
 };
 
 // Boot: an export cut short by a restart returns to work.
 export const recoverClipExports = async (database?: DbOrTx): Promise<number> => {
   const jobs = await listProcessingClipExports(database);
-  for (const job of jobs) void runClipExport(job.jobId, database);
+  for (const job of jobs) enqueueClipExport(job.jobId, database);
   return jobs.length;
 };
 
