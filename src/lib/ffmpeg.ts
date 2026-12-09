@@ -23,6 +23,7 @@ export type FfmpegResult = {
 export type FfmpegOptions = {
   // aborts the run: the process is killed and the promise rejects
   signal?: AbortSignal;
+  onStdout?: (line: string) => void;
 };
 
 const abortError = () => Object.assign(new Error("ffmpeg run aborted"), { name: "AbortError" });
@@ -37,6 +38,7 @@ export const runFfmpegBounded = (
   new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
+    let stdoutPending = "";
     let stderr = "";
     let nonMonotonous = false;
     let settled = false;
@@ -69,18 +71,25 @@ export const runFfmpegBounded = (
     options.signal?.addEventListener("abort", onAbort);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdout.length < STDOUT_CAP) stdout += chunk.toString();
+      const text = chunk.toString();
+      if (settled) return;
+      stdout += text.slice(0, STDOUT_CAP - stdout.length);
+      if (!options.onStdout) return;
+      const lines = (stdoutPending + text).split(/\r?\n/);
+      stdoutPending = (lines.pop() ?? "").slice(-STDERR_TAIL);
+      for (const line of lines) options.onStdout(line);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
-      if (/Non-monotonous DTS/i.test(text)) nonMonotonous = true;
+      if (/Non-monoton(?:ous|ic) DTS/i.test(stderr.slice(-32) + text)) nonMonotonous = true;
       stderr = (stderr + text).slice(-STDERR_TAIL);
     });
 
     child.on("error", (error) => settle(error));
-    child.on("close", (code) =>
-      code === 0 ? settle() : settle(new Error(`${command} exited ${code}: ${stderr}`)),
-    );
+    child.on("close", (code) => {
+      if (!settled && stdoutPending) options.onStdout?.(stdoutPending);
+      code === 0 ? settle() : settle(new Error(`${command} exited ${code}: ${stderr}`));
+    });
   });
 
 // The probe answer on stdout, trimmed. Same bounds as the encoder runner.

@@ -23,6 +23,7 @@ import {
   markClipExportFailed,
   markClipExportReady,
   startClipExportRecord,
+  updateClipExportProgress,
   type ClipExportRow,
 } from "../repositories/clip-export.repository";
 
@@ -52,14 +53,18 @@ const copyUploadedClip = async (clip: VideoClipRow) => {
   return { key, sizeBytes: clip.fileSizeBytes ?? 0 };
 };
 
+const clipScratchRoot = path.join(os.tmpdir(), "travis-clip-export");
+
 const defaultDeps: ClipExportDeps = {
   mergeClip,
-  scratchRoot: (jobId) => path.join(os.tmpdir(), "travis-clip-export", String(jobId)),
+  scratchRoot: (jobId) => path.join(clipScratchRoot, String(jobId)),
   copyUploaded: copyUploadedClip,
 };
 
 export const clipExportDeps: ClipExportDeps = { ...defaultDeps };
 export const resetClipExportDeps = () => Object.assign(clipExportDeps, defaultDeps);
+
+const waitingExports = new Set<number>();
 
 export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   clipId: row.clipId,
@@ -69,6 +74,8 @@ export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   error: row.error,
   startedAt: row.startedAt.toISOString(),
   finishedAt: row.finishedAt?.toISOString() ?? null,
+  progress: row.status === "ready" ? 100 : row.progress,
+  queued: row.status === "processing" && waitingExports.has(row.jobId),
 });
 
 // flow: claim row > merge > ready or failed > remove this job's scratch only
@@ -77,7 +84,7 @@ export const runClipExport = async (
   database?: DbOrTx,
 ): Promise<ClipExportRow | null> => {
   const job = await findClipExportById(jobId, database);
-  if (!job || job.status === "ready") return job;
+  if (!job || job.status !== "processing") return job;
 
   const scratch = clipExportDeps.scratchRoot(jobId);
   try {
@@ -92,7 +99,15 @@ export const runClipExport = async (
         database,
       );
     }
-    const result = await clipExportDeps.mergeClip(job.clipId, scratch);
+    const result = await clipExportDeps.mergeClip(job.clipId, scratch, {
+      onProgress: async (progress) => {
+        const bounded = Math.max(0, Math.min(99, Math.floor(progress)));
+        if (bounded - job.progress >= 5 || bounded === 99) {
+          await updateClipExportProgress(jobId, bounded, database);
+          job.progress = bounded;
+        }
+      },
+    });
     if (result.status === "ok" && result.key) {
       const filename = result.key.split("/").pop() ?? `clip-${job.clipId}.mkv`;
       return await markClipExportReady(
@@ -120,7 +135,21 @@ export const runClipExport = async (
   }
 };
 
-// A ready job keeps its object; a failed job retries the same row.
+// ponytail: one worker per app process. Add DB leases before scaling replicas.
+let exportTail = Promise.resolve();
+
+// Give one export at a time the worker slot.
+const enqueueClipExport = (jobId: number, database?: DbOrTx) => {
+  waitingExports.add(jobId);
+  exportTail = exportTail.then(async () => {
+    waitingExports.delete(jobId);
+    await runClipExport(jobId, database);
+  }).catch((error) => {
+    log.error("clip export worker error", { jobId, err: String(error) });
+  });
+};
+
+// A ready job keeps its object. A failed job retries the same row.
 export const startClipExport = async (
   clipId: number,
   database?: DbOrTx,
@@ -131,15 +160,24 @@ export const startClipExport = async (
   }
 
   const job = await startClipExportRecord(clipId, database);
-  if (!job) throw new Error(`failed to start clip export for ${clipId}`);
-  void runClipExport(job.jobId, database);
-  return job;
+  if (job) {
+    enqueueClipExport(job.jobId, database);
+    return job;
+  }
+  const concurrent = await findClipExportByClipId(clipId, database);
+  if (!concurrent) throw new Error(`failed to start clip export for ${clipId}`);
+  return concurrent;
 };
 
-// Boot: an export cut short by a restart returns to work.
+// Boot only: remove scratch from the stopped worker.
+export const cleanupClipExportScratch = async (): Promise<void> => {
+  await rm(clipScratchRoot, { recursive: true, force: true });
+};
+
+// Restore pending jobs from the database.
 export const recoverClipExports = async (database?: DbOrTx): Promise<number> => {
   const jobs = await listProcessingClipExports(database);
-  for (const job of jobs) void runClipExport(job.jobId, database);
+  for (const job of jobs) enqueueClipExport(job.jobId, database);
   return jobs.length;
 };
 
@@ -168,8 +206,10 @@ export const getClipExportJobStatus = async (
   return {
     jobId: job.jobId,
     clipId: job.clipId,
-    status: JOB_STATUS[job.status],
-    progress: job.status === "ready" ? 100 : 0,
+    status: job.status === "processing" && waitingExports.has(jobId)
+      ? "queued"
+      : JOB_STATUS[job.status],
+    progress: job.status === "ready" ? 100 : job.progress,
     error: job.status === "failed" ? (job.error ?? "export failed") : null,
   };
 };

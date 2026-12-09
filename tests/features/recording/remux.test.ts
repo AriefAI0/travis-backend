@@ -72,10 +72,15 @@ describe.skipIf(!ffmpegAvailable)("clip merge", () => {
       return [];
     };
 
-    const result = await mergeClip(900, scratch);
+    const progress: number[] = [];
+    const result = await mergeClip(900, scratch, { onProgress: (value) => void progress.push(value) });
 
     expect(result.status).toBe("ok");
     expect(result.step).toBe("copy");
+    expect(progress[0]).toBe(25);
+    expect(progress.some((value) => value > 50 && value <= 80)).toBe(true);
+    expect(progress.at(-1)).toBe(99);
+    expect(progress.every((value, index) => index === 0 || value >= progress[index - 1]!)).toBe(true);
     expect(result.key).toBe("org/session/clips/1-gvi/exports/merged-2.mkv");
     expect(stored.size).toBe(1);
     expect(cached).toMatchObject({ ingestId: 42, segmentCount: 2 });

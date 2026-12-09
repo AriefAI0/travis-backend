@@ -747,7 +747,7 @@ export type ClipExportJobStatus = {
   jobId: number;
   clipId: number;
   status: "queued" | "running" | "done" | "failed";
-  // percent: the merge reports none, so only a finished job knows 100
+  // Only a ready export reaches 100.
   progress: number;
   error: string | null;
 };
@@ -760,6 +760,8 @@ export type ClipExportState = {
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
+  progress: number;
+  queued: boolean;
 };
 
 /**
