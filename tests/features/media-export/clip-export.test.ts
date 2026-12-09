@@ -13,6 +13,7 @@ import {
   clipExportDeps,
   getClipExport,
   getClipExportDownload,
+  getClipExportJobStatus,
   recoverClipExports,
   resetClipExportDeps,
   runClipExport,
@@ -128,6 +129,43 @@ describe("clip export jobs", () => {
     await runClipExport(job!.jobId, testDb);
 
     expect(await getClipExport(7, testDb)).toMatchObject({ state: "ready", progress: 100 });
+  });
+
+  it("keeps progress on reopen and queues a second clip until the worker is free", async () => {
+    await testDb.insert(schema.videoClip).values({
+      clipId: 8, resultId: 5001, sessionId: 101, startOffsetMs: 0, endOffsetMs: 30_000,
+    });
+    const active = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const secondStarted = Promise.withResolvers<void>();
+    clipExportDeps.mergeClip = mock(async (clipId, _scratch, options) => {
+      if (clipId === 7) {
+        await options?.onProgress?.(35);
+        active.resolve();
+        await release.promise;
+      } else {
+        secondStarted.resolve();
+      }
+      return readyMerge;
+    });
+
+    await startClipExport(7, testDb);
+    try {
+      await active.promise;
+      const second = await startClipExport(8, testDb);
+      expect(await getClipExport(7, testDb)).toMatchObject({ progress: 35, queued: false });
+      expect(await getClipExport(8, testDb)).toMatchObject({ progress: 0, queued: true });
+      expect(await getClipExportJobStatus(second.jobId, testDb)).toMatchObject({ status: "queued" });
+      expect(clipExportDeps.mergeClip).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+    }
+    await secondStarted.promise;
+    for (let i = 0; i < 50; i++) {
+      if ((await getClipExport(8, testDb))?.state === "ready") break;
+      await Bun.sleep(20);
+    }
+    expect(await getClipExport(8, testDb)).toMatchObject({ state: "ready", progress: 100, queued: false });
   });
 
   it("stores the stored MKV leaf and byte size", async () => {

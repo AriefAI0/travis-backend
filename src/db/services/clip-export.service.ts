@@ -53,14 +53,18 @@ const copyUploadedClip = async (clip: VideoClipRow) => {
   return { key, sizeBytes: clip.fileSizeBytes ?? 0 };
 };
 
+const clipScratchRoot = path.join(os.tmpdir(), "travis-clip-export");
+
 const defaultDeps: ClipExportDeps = {
   mergeClip,
-  scratchRoot: (jobId) => path.join(os.tmpdir(), "travis-clip-export", String(jobId)),
+  scratchRoot: (jobId) => path.join(clipScratchRoot, String(jobId)),
   copyUploaded: copyUploadedClip,
 };
 
 export const clipExportDeps: ClipExportDeps = { ...defaultDeps };
 export const resetClipExportDeps = () => Object.assign(clipExportDeps, defaultDeps);
+
+const waitingExports = new Set<number>();
 
 export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   clipId: row.clipId,
@@ -71,6 +75,7 @@ export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   startedAt: row.startedAt.toISOString(),
   finishedAt: row.finishedAt?.toISOString() ?? null,
   progress: row.status === "ready" ? 100 : row.progress,
+  queued: row.status === "processing" && waitingExports.has(row.jobId),
 });
 
 // flow: claim row > merge > ready or failed > remove this job's scratch only
@@ -135,7 +140,9 @@ let exportTail = Promise.resolve();
 
 // Give one export at a time the worker slot.
 const enqueueClipExport = (jobId: number, database?: DbOrTx) => {
+  waitingExports.add(jobId);
   exportTail = exportTail.then(async () => {
+    waitingExports.delete(jobId);
     await runClipExport(jobId, database);
   }).catch((error) => {
     log.error("clip export worker error", { jobId, err: String(error) });
@@ -162,7 +169,12 @@ export const startClipExport = async (
   return concurrent;
 };
 
-// Boot: an export cut short by a restart returns to work.
+// Boot only: remove scratch from the stopped worker.
+export const cleanupClipExportScratch = async (): Promise<void> => {
+  await rm(clipScratchRoot, { recursive: true, force: true });
+};
+
+// Restore pending jobs from the database.
 export const recoverClipExports = async (database?: DbOrTx): Promise<number> => {
   const jobs = await listProcessingClipExports(database);
   for (const job of jobs) enqueueClipExport(job.jobId, database);
@@ -194,7 +206,9 @@ export const getClipExportJobStatus = async (
   return {
     jobId: job.jobId,
     clipId: job.clipId,
-    status: JOB_STATUS[job.status],
+    status: job.status === "processing" && waitingExports.has(jobId)
+      ? "queued"
+      : JOB_STATUS[job.status],
     progress: job.status === "ready" ? 100 : job.progress,
     error: job.status === "failed" ? (job.error ?? "export failed") : null,
   };
