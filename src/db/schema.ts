@@ -185,6 +185,21 @@ export const project = pgTable(
 );
 
 /* =========================================================
+   PLATFORM STRUCTURE (3D viewer model, one JSON blob per project)
+========================================================= */
+export const platformStructure = pgTable("platform_structure", {
+  projectId: integer("project_id")
+    .primaryKey()
+    .references(() => project.projectId, { onDelete: "cascade" }),
+
+  // whole model as authored in the 3D window; the app owns its shape
+  structureData: jsonb("structure_data").$type<Record<string, unknown>>().notNull(),
+
+  ...createdAt,
+  ...updatedAt,
+});
+
+/* =========================================================
    SESSION (each session IS the master recording)
    start_epoch / end_epoch / duration_ms replace master_video.
 ========================================================= */

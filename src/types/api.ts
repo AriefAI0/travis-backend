@@ -911,6 +911,26 @@ export const projectInputSchema = z.object({
   documentId: optionalText,
 });
 
+// platform structure — one blob per project; unknown keys (conductors, rows,
+// anodes, metadata) pass through untouched
+const platformNodeSchema = z.looseObject({
+  id: z.string().min(1),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  z: z.number().finite(),
+});
+
+const platformMemberSchema = z.looseObject({
+  id: z.string().min(1),
+  from: z.string().min(1),
+  to: z.string().min(1),
+});
+
+export const platformStructureInputSchema = z.looseObject({
+  nodes: z.array(platformNodeSchema).max(20000),
+  members: z.array(platformMemberSchema).max(50000),
+});
+
 // structure
 export const createAssetSchema = z.object({ projectId: id, name: z.string().min(1) });
 export const updateAssetSchema = z.object({ name: z.string().min(1) });
