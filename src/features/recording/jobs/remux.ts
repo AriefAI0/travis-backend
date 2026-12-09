@@ -198,7 +198,11 @@ const empty = (status: RemuxStatus, error: string | null = null): RemuxResult =>
 export const mergeClip = async (
   clipId: number,
   scratchRoot: string,
-  options: { signal?: AbortSignal; deps?: RemuxDeps } = {},
+  options: {
+    signal?: AbortSignal;
+    deps?: RemuxDeps;
+    onProgress?: (percent: number) => void | Promise<void>;
+  } = {},
 ): Promise<RemuxResult> => {
   const deps = options.deps ?? remuxDeps;
   const signal = options.signal;

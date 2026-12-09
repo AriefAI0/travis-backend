@@ -172,6 +172,18 @@ describe("clip export routes", () => {
     expect((await json(res)).code).toBe("export_not_ready");
   });
 
+  it("reports persisted progress in the clip export state", async () => {
+    await seedClip();
+    const job = await startClipExportRecord(7, testDb);
+    await testDb
+      .update(schema.clipExportJob)
+      .set({ progress: 35 })
+      .where(eq(schema.clipExportJob.jobId, job!.jobId));
+
+    const res = await request("/api/v1/clips/7/export");
+    expect((await json(res)).data).toMatchObject({ state: "processing", progress: 35 });
+  });
+
   it("reports a queued job as running with no percent yet", async () => {
     await seedClip();
     const job = await startClipExportRecord(7, testDb);

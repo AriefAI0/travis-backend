@@ -1,0 +1,1 @@
+ALTER TABLE "clip_export_job" ADD COLUMN "progress" integer DEFAULT 0 NOT NULL;

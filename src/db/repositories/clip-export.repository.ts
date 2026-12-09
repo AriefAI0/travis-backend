@@ -1,4 +1,4 @@
-import { asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, lt } from "drizzle-orm";
 
 import { db, type DbOrTx } from "../client";
 import { clipExportJob } from "../schema";
@@ -33,6 +33,7 @@ export const startClipExportRecord = async (
       target: clipExportJob.clipId,
       set: {
         status: "processing",
+        progress: 0,
         objectKey: null,
         filename: null,
         sizeBytes: null,
@@ -47,6 +48,24 @@ export const startClipExportRecord = async (
   return rows[0] ?? null;
 };
 
+// Only advance progress while work is active.
+export const updateClipExportProgress = async (
+  jobId: number,
+  progress: number,
+  database: DbOrTx = db,
+) => {
+  if (!Number.isFinite(progress)) return;
+  const bounded = Math.min(99, Math.floor(progress));
+  await database
+    .update(clipExportJob)
+    .set({ progress: bounded, updatedAt: new Date() })
+    .where(and(
+      eq(clipExportJob.jobId, jobId),
+      eq(clipExportJob.status, "processing"),
+      lt(clipExportJob.progress, bounded),
+    ));
+};
+
 export const markClipExportReady = async (
   jobId: number,
   values: { objectKey: string; filename: string; sizeBytes: number },
@@ -56,6 +75,7 @@ export const markClipExportReady = async (
     .update(clipExportJob)
     .set({
       status: "ready",
+      progress: 100,
       objectKey: values.objectKey,
       filename: values.filename,
       sizeBytes: values.sizeBytes,

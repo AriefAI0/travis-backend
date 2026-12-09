@@ -1687,6 +1687,7 @@ export const clipExportJob = pgTable(
       .references(() => videoClip.clipId, { onDelete: "cascade" }),
 
     status: clipExportStatus("status").notNull().default("processing"),
+    progress: integer("progress").notNull().default(0),
     objectKey: text("object_key"),
     filename: text("filename"),
     sizeBytes: bigint("size_bytes", { mode: "number" }),

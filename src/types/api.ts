@@ -760,6 +760,7 @@ export type ClipExportState = {
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
+  progress: number;
 };
 
 /**

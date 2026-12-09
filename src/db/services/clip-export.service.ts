@@ -23,6 +23,7 @@ import {
   markClipExportFailed,
   markClipExportReady,
   startClipExportRecord,
+  updateClipExportProgress,
   type ClipExportRow,
 } from "../repositories/clip-export.repository";
 
@@ -69,6 +70,7 @@ export const clipExportState = (row: ClipExportRow): ClipExportState => ({
   error: row.error,
   startedAt: row.startedAt.toISOString(),
   finishedAt: row.finishedAt?.toISOString() ?? null,
+  progress: row.progress,
 });
 
 // flow: claim row > merge > ready or failed > remove this job's scratch only
@@ -92,7 +94,15 @@ export const runClipExport = async (
         database,
       );
     }
-    const result = await clipExportDeps.mergeClip(job.clipId, scratch);
+    const result = await clipExportDeps.mergeClip(job.clipId, scratch, {
+      onProgress: async (progress) => {
+        const bounded = Math.max(0, Math.min(99, Math.floor(progress)));
+        if (bounded - job.progress >= 5 || bounded === 99) {
+          await updateClipExportProgress(jobId, bounded, database);
+          job.progress = bounded;
+        }
+      },
+    });
     if (result.status === "ok" && result.key) {
       const filename = result.key.split("/").pop() ?? `clip-${job.clipId}.mkv`;
       return await markClipExportReady(
@@ -169,7 +179,7 @@ export const getClipExportJobStatus = async (
     jobId: job.jobId,
     clipId: job.clipId,
     status: JOB_STATUS[job.status],
-    progress: job.status === "ready" ? 100 : 0,
+    progress: job.status === "ready" ? 100 : job.progress,
     error: job.status === "failed" ? (job.error ?? "export failed") : null,
   };
 };

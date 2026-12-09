@@ -111,6 +111,22 @@ describe("clip export jobs", () => {
     expect(row?.status).toBe("ready");
   });
 
+  it("persists merge progress in the export state", async () => {
+    clipExportDeps.mergeClip = mock(async (_clipId, _scratch, options) => {
+      await options?.onProgress?.(5);
+      await options?.onProgress?.(8);
+      await options?.onProgress?.(12);
+      const row = await findClipExportByClipId(7, testDb);
+      expect(row?.progress).toBe(12);
+      return readyMerge;
+    });
+
+    const job = await startClipExportRecord(7, testDb);
+    await runClipExport(job!.jobId, testDb);
+
+    expect(await getClipExport(7, testDb)).toMatchObject({ state: "ready", progress: 100 });
+  });
+
   it("stores the stored MKV leaf and byte size", async () => {
     const job = await startClipExportRecord(7, testDb);
     await runClipExport(job!.jobId, testDb);
