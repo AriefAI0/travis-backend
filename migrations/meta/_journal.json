@@ -162,6 +162,20 @@
       "when": 1796376043605,
       "tag": "0022_boring_wrecker",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796722532276,
+      "tag": "0023_worthless_snowbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796791265142,
+      "tag": "0024_wakeful_iron_patriot",
+      "breakpoints": true
     }
   ]
 }

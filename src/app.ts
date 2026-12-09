@@ -4,6 +4,7 @@ import { logger } from "hono/logger";
 import { healthRoutesFor } from "./features/health/routes";
 import { inspectionRoutes } from "./features/inspections/routes";
 import { projectRoutes } from "./features/projects/routes";
+import { platformStructureRoutes } from "./features/platform-structure/routes";
 import { recordingRoutes } from "./features/recording/routes";
 import { resultRoutes } from "./features/results/routes";
 import { ingestRoutes } from "./features/recording/ingest-routes";
@@ -68,6 +69,7 @@ app.route("/", auditRoutes());
 // guarded features and never sits in front of another route.
 app.route("/", eventRoutes());
 app.route("/", projectRoutes());
+app.route("/", platformStructureRoutes());
 app.route("/", taskStructureRoutes());
 app.route("/", plannedInspectionRoutes());
 app.route("/", pipelineRoutes());

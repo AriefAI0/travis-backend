@@ -107,6 +107,7 @@ const deleteOrder = [
   schema.session,
   schema.report,
   schema.excelExport,
+  schema.platformStructure,
   schema.project,
 
   // auth block: last, and children first — auth_user goes after everything

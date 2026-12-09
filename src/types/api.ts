@@ -747,7 +747,7 @@ export type ClipExportJobStatus = {
   jobId: number;
   clipId: number;
   status: "queued" | "running" | "done" | "failed";
-  // percent: the merge reports none, so only a finished job knows 100
+  // Only a ready export reaches 100.
   progress: number;
   error: string | null;
 };
@@ -760,6 +760,8 @@ export type ClipExportState = {
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
+  progress: number;
+  queued: boolean;
 };
 
 /**
@@ -909,6 +911,26 @@ export const projectInputSchema = z.object({
   title: z.string().min(1),
   description: optionalText,
   documentId: optionalText,
+});
+
+// platform structure — one blob per project; unknown keys (conductors, rows,
+// anodes, metadata) pass through untouched
+const platformNodeSchema = z.looseObject({
+  id: z.string().min(1),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  z: z.number().finite(),
+});
+
+const platformMemberSchema = z.looseObject({
+  id: z.string().min(1),
+  from: z.string().min(1),
+  to: z.string().min(1),
+});
+
+export const platformStructureInputSchema = z.looseObject({
+  nodes: z.array(platformNodeSchema).max(20000),
+  members: z.array(platformMemberSchema).max(50000),
 });
 
 // structure

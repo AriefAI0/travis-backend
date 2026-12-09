@@ -26,6 +26,15 @@ describe("runFfmpegBounded", () => {
     expect(result.nonMonotonous).toBe(true);
   });
 
+  it("emits complete stdout lines and the final partial line", async () => {
+    const [command, args] = node("process.stdout.write('out_time_us=1000\\r\\nprogress=end')");
+    const lines: string[] = [];
+
+    await runFfmpegBounded(command, args, 5_000, { onStdout: (line) => lines.push(line) });
+
+    expect(lines).toEqual(["out_time_us=1000", "progress=end"]);
+  });
+
   it("keeps the exit code and the stderr tail in the error", async () => {
     const [command, args] = node("console.error('bad frame'); process.exit(3)");
 
