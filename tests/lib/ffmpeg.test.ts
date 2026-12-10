@@ -56,6 +56,59 @@ describe("runFfmpegBounded", () => {
 
     await expect(run).rejects.toMatchObject({ name: "AbortError" });
   });
+
+  it("survives past stallTimeoutMs while activity keeps arriving", async () => {
+    // one tick every 80ms, 6 ticks total (480ms) with a 150ms stall budget
+    const [command, args] = node(
+      "let i = 0;" +
+        "const t = setInterval(() => { console.log('out_time_us=' + (++i * 1000));" +
+        " if (i >= 6) { clearInterval(t); process.exit(0); } }, 80)",
+    );
+
+    const result = await runFfmpegBounded(command, args, 5_000, { stallTimeoutMs: 150 });
+
+    expect(result.stdout).toContain("out_time_us=6000");
+  });
+
+  it("kills a silent process after stallTimeoutMs", async () => {
+    const [command, args] = node("setTimeout(() => {}, 60_000)");
+
+    await expect(
+      runFfmpegBounded(command, args, 60_000, { stallTimeoutMs: 150 }),
+    ).rejects.toThrow(/stalled: no activity for 150ms/);
+  });
+
+  it("kills a process that keeps emitting non-activity lines", async () => {
+    // out_time_us stuck at 0: isActivity rejects every tick
+    const [command, args] = node(
+      "const t = setInterval(() => console.log('out_time_us=0'), 50); setTimeout(() => clearInterval(t), 60_000)",
+    );
+    let last = -1;
+
+    await expect(
+      runFfmpegBounded(command, args, 60_000, {
+        stallTimeoutMs: 200,
+        isActivity: (line) => {
+          const match = /^out_time_us=(\d+)$/.exec(line);
+          if (!match) return false;
+          const value = Number(match[1]);
+          if (value <= last) return false;
+          last = value;
+          return true;
+        },
+      }),
+    ).rejects.toThrow(/stalled: no activity for 200ms/);
+  });
+
+  it("timeoutMs still kills a process that keeps emitting activity", async () => {
+    const [command, args] = node(
+      "const t = setInterval(() => console.log('out_time_us=' + Date.now()), 30); setTimeout(() => clearInterval(t), 60_000)",
+    );
+
+    await expect(
+      runFfmpegBounded(command, args, 300, { stallTimeoutMs: 5_000 }),
+    ).rejects.toThrow(/exceeded 300ms/);
+  });
 });
 
 describe("parseVideoProbe", () => {

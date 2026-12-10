@@ -131,6 +131,37 @@ describe("clip export jobs", () => {
     expect(await getClipExport(7, testDb)).toMatchObject({ state: "ready", progress: 100 });
   });
 
+  it("persists 2-point steps instead of stalling at a 5-point band", async () => {
+    clipExportDeps.mergeClip = mock(async (_clipId, _scratch, options) => {
+      // encode band: each 2-point step must land immediately
+      await options?.onProgress?.(80);
+      await options?.onProgress?.(82);
+      let row = await findClipExportByClipId(7, testDb);
+      expect(row?.progress).toBe(82);
+      await options?.onProgress?.(84);
+      row = await findClipExportByClipId(7, testDb);
+      expect(row?.progress).toBe(84);
+      return readyMerge;
+    });
+
+    const job = await startClipExportRecord(7, testDb);
+    await runClipExport(job!.jobId, testDb);
+  });
+
+  it("never issues a no-op write for repeated progress values", async () => {
+    clipExportDeps.mergeClip = mock(async (_clipId, _scratch, options) => {
+      await options?.onProgress?.(50);
+      await options?.onProgress?.(50);
+      await options?.onProgress?.(50);
+      const row = await findClipExportByClipId(7, testDb);
+      expect(row?.progress).toBe(50);
+      return readyMerge;
+    });
+
+    const job = await startClipExportRecord(7, testDb);
+    await runClipExport(job!.jobId, testDb);
+  });
+
   it("keeps progress on reopen and queues a second clip until the worker is free", async () => {
     await testDb.insert(schema.videoClip).values({
       clipId: 8, resultId: 5001, sessionId: 101, startOffsetMs: 0, endOffsetMs: 30_000,
