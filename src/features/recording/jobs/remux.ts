@@ -25,13 +25,21 @@ import {
   findClipCacheHit,
   storeClipCache,
 } from "../../../db/services/clip-cache.service";
-import { contiguousPrefix } from "../../playback-stream/hls";
+import {
+  buildPlaylist,
+  contiguousPrefix,
+  targetDurationSeconds,
+} from "../../playback-stream/hls";
 
-// A clip merge is bounded by its own length, scaled from the phase 0 ladder
-// timings: 1.2 s per clip minute to copy, 8 s per clip minute to encode.
-const COPY_TIMEOUT_PER_MINUTE_MS = 3_000;
-const ENCODE_TIMEOUT_PER_MINUTE_MS = 15_000;
-const MIN_TIMEOUT_MS = 60_000;
+// A clip merge is bounded by its own length. Copy is mostly I/O after the hls
+// demuxer; encode is CPU-bound and gets a generous ceiling so a 3-hour clip
+// finishes on a slow host. The stall watchdog kills a wedged run long before
+// either ceiling matters.
+const COPY_TIMEOUT_PER_MINUTE_MS = 15_000;
+const ENCODE_TIMEOUT_PER_MINUTE_MS = 90_000;
+const COPY_MIN_TIMEOUT_MS = 300_000;
+const ENCODE_MIN_TIMEOUT_MS = 600_000;
+const STALL_TIMEOUT_MS = 120_000;
 
 // Fetch retries: 1 s, 4 s, 16 s. A late segment is usually a flushing writer.
 const RETRY_DELAYS_MS = [1_000, 4_000, 16_000];
@@ -39,8 +47,10 @@ const RETRY_DELAYS_MS = [1_000, 4_000, 16_000];
 // Room left on the scratch volume beyond the clip's own bytes.
 const SPACE_MARGIN_BYTES = 256 * 1024 * 1024;
 
-// The gate: duration within 2% of the summed segment durations.
+// The gate: duration within 2% of the summed segment durations, with a floor
+// so AAC priming drift (~45ms per discontinuity) cannot fail short clips.
 const DURATION_TOLERANCE = 0.02;
+const DURATION_FLOOR_SEC = 0.5;
 
 export type RemuxStatus = "ok" | "partial" | "skipped" | "failed";
 
@@ -114,8 +124,8 @@ const defaultDeps: RemuxDeps = {
 export const remuxDeps: RemuxDeps = { ...defaultDeps };
 export const resetRemuxDeps = () => Object.assign(remuxDeps, defaultDeps);
 
-const timeoutFor = (durationMs: number, perMinuteMs: number) =>
-  Math.max(MIN_TIMEOUT_MS, Math.ceil((durationMs / 60_000) * perMinuteMs));
+const timeoutFor = (durationMs: number, perMinuteMs: number, minMs: number) =>
+  Math.max(minMs, Math.ceil((durationMs / 60_000) * perMinuteMs));
 
 // Hash the segment without buffering it.
 const sha256Of = async (file: string) => {
@@ -155,9 +165,11 @@ const fetchWithCheck = async (
   return false;
 };
 
-// Read the segments directly and report muxed time.
-const runConcat = async (
-  listFile: string,
+// Remux the local VOD playlist through the hls demuxer. Progress is measured
+// in muxed time; the stall watchdog resets only on advancing out_time so a
+// wedged encoder dies in STALL_TIMEOUT_MS instead of burning the hard ceiling.
+const runRemux = async (
+  playlistFile: string,
   target: string,
   durationMs: number,
   deps: RemuxDeps,
@@ -167,17 +179,33 @@ const runConcat = async (
 ) => {
   const [start, end] = encode ? [80, 94] : [50, 80];
   const codecs = encode
-    ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", "-c:a", "aac"]
+    ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac"]
     : ["-c", "copy"];
   let progress = Promise.resolve();
   let latest = start;
+  let lastOutTimeUs = -1;
   return deps.runFfmpeg(
     env.FFMPEG_PATH,
-    ["-y", "-v", "warning", "-nostats", "-fflags", "+genpts", "-f", "concat", "-safe", "1", "-i", listFile,
+    ["-y", "-v", "warning", "-nostats", "-fflags", "+genpts",
+      "-allowed_extensions", "ALL", "-i", playlistFile,
       "-avoid_negative_ts", "make_zero", ...codecs, "-progress", "pipe:1", target],
-    timeoutFor(durationMs, encode ? ENCODE_TIMEOUT_PER_MINUTE_MS : COPY_TIMEOUT_PER_MINUTE_MS),
+    timeoutFor(
+      durationMs,
+      encode ? ENCODE_TIMEOUT_PER_MINUTE_MS : COPY_TIMEOUT_PER_MINUTE_MS,
+      encode ? ENCODE_MIN_TIMEOUT_MS : COPY_MIN_TIMEOUT_MS,
+    ),
     {
       signal,
+      stallTimeoutMs: STALL_TIMEOUT_MS,
+      isActivity: (line) => {
+        if (line === "progress=end") return true;
+        const match = /^out_time_(?:ms|us)=(\d+)$/.exec(line);
+        if (!match) return false;
+        const value = Number(match[1]);
+        if (value <= lastOutTimeUs) return false;
+        lastOutTimeUs = value;
+        return true;
+      },
       onStdout: (line) => {
         const match = /^out_time_(?:ms|us)=(\d+)$/.exec(line);
         if (!onProgress || !match || durationMs <= 0) return;
@@ -192,13 +220,20 @@ const runConcat = async (
   ).finally(() => progress);
 };
 
-// Check the container duration against the segment sum.
+// Check the container duration against the segment sum. AAC priming at a
+// discontinuity adds up to ~45ms per boundary, so the tolerance never drops
+// below DURATION_FLOOR_SEC.
 const passesGate = async (file: string, expectedMs: number, deps: RemuxDeps) => {
   const duration = await deps.probeDuration(file);
-  if (duration === null) return { ok: false, durationMs: 0 };
+  if (duration === null) return { ok: false, durationMs: 0, reason: "probe returned null" };
   const expected = expectedMs / 1000;
-  const within = expected === 0 || Math.abs(duration - expected) / expected <= DURATION_TOLERANCE;
-  return { ok: within, durationMs: Math.round(duration * 1000) };
+  const tolerance = Math.max(expected * DURATION_TOLERANCE, DURATION_FLOOR_SEC);
+  const within = expected === 0 || Math.abs(duration - expected) <= tolerance;
+  return {
+    ok: within,
+    durationMs: Math.round(duration * 1000),
+    reason: within ? null : `duration ${duration.toFixed(3)}s vs expected ${expected.toFixed(3)}s`,
+  };
 };
 
 const empty = (status: RemuxStatus, error: string | null = null): RemuxResult => ({
@@ -265,7 +300,8 @@ export const mergeClip = async (
     const files: string[] = [];
     for (const [index, segment] of segments.entries()) {
       if (signal?.aborted) throw Object.assign(new Error("merge aborted"), { name: "AbortError" });
-      const destination = path.join(directory, `${String(index).padStart(5, "0")}.ts`);
+      // name by sequence so buildPlaylist's segmentUri(sequence) resolves
+      const destination = path.join(directory, `${String(segment.sequence).padStart(5, "0")}.ts`);
       if (!(await fetchWithCheck(segment, destination, deps))) {
         // a hole in the middle is a partial clip; nothing past it is playable
         return empty("partial", `segment ${segment.sequence} never arrived`);
@@ -275,14 +311,45 @@ export const mergeClip = async (
     }
 
     const target = path.join(directory, "clip.mkv");
-    const listFile = path.join(directory, "segments.txt");
-    // Safe mode accepts these generated sibling names.
-    await Bun.write(listFile, files.map((file) => `file ${path.basename(file)}\n`).join(""));
+    const playlistFile = path.join(directory, "index.m3u8");
+    // closed: true even for an open ingest: a local EVENT playlist would make
+    // the hls demuxer wait for segments that never arrive
+    await Bun.write(playlistFile, buildPlaylist(
+      {
+        segments: segments.map((segment, index) => ({
+          sequence: segment.sequence,
+          durationMs: segment.durationMs,
+          // a leading discontinuity before segment 0 is meaningless
+          discontinuity: index > 0 && segment.discontinuity,
+        })),
+        closed: true,
+        mediaSequence: 0,
+        targetDurationSeconds: targetDurationSeconds(segments),
+      },
+      (sequence) => `${String(sequence).padStart(5, "0")}.ts`,
+    ));
+
+    // The Matroska muxer emits a benign Non-monotonic DTS warning on AAC audio
+    // at a discontinuity boundary; only a clean clip treats it as a hard fail.
+    const hasDiscontinuity = segments.some((segment, index) => index > 0 && segment.discontinuity);
+
     let step: RemuxResult["step"] = "copy";
-    let gated = { ok: false, durationMs: 0 };
+    let gated = { ok: false, durationMs: 0, reason: null as string | null };
     try {
-      const copied = await runConcat(listFile, target, durationMs, deps, false, signal, options.onProgress);
-      if (!copied.nonMonotonous) gated = await passesGate(target, durationMs, deps);
+      const copied = await runRemux(playlistFile, target, durationMs, deps, false, signal, options.onProgress);
+      if (copied.nonMonotonous) {
+        log.warn("clip copy reported non-monotonic DTS", { clipId, hasDiscontinuity });
+      }
+      gated = await passesGate(target, durationMs, deps);
+      if (!gated.ok || (copied.nonMonotonous && !hasDiscontinuity)) {
+        log.warn("clip copy failed gate", {
+          clipId,
+          nonMonotonous: copied.nonMonotonous,
+          hasDiscontinuity,
+          reason: gated.reason ?? "nonMonotonous on continuous clip",
+        });
+        gated = { ...gated, ok: false };
+      }
     } catch (error) {
       if (signal?.aborted) throw error;
       log.warn("clip stream copy failed", { clipId, err: String(error) });
@@ -291,9 +358,17 @@ export const mergeClip = async (
     // Re-encode if stream copy cannot pass the gate.
     if (!gated.ok) {
       await options.onProgress?.(80);
-      const encoded = await runConcat(listFile, target, durationMs, deps, true, signal, options.onProgress);
+      const encoded = await runRemux(playlistFile, target, durationMs, deps, true, signal, options.onProgress);
       step = "encode";
-      if (!encoded.nonMonotonous) gated = await passesGate(target, durationMs, deps);
+      gated = await passesGate(target, durationMs, deps);
+      if (!gated.ok || encoded.nonMonotonous) {
+        log.warn("clip encode failed gate", {
+          clipId,
+          nonMonotonous: encoded.nonMonotonous,
+          reason: gated.reason ?? "nonMonotonous",
+        });
+        if (!gated.ok || encoded.nonMonotonous) gated = { ...gated, ok: false };
+      }
     }
 
     if (!gated.ok) return empty("failed", "no ladder step produced a playable file");

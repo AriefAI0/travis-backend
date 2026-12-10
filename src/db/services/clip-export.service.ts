@@ -99,12 +99,16 @@ export const runClipExport = async (
         database,
       );
     }
+    let lastWriteAt = Date.now();
     const result = await clipExportDeps.mergeClip(job.clipId, scratch, {
       onProgress: async (progress) => {
         const bounded = Math.max(0, Math.min(99, Math.floor(progress)));
-        if (bounded - job.progress >= 5 || bounded === 99) {
+        const elapsed = Date.now() - lastWriteAt;
+        // guard against no-op writes; updateClipExportProgress enforces lt()
+        if (bounded > job.progress && (bounded - job.progress >= 2 || elapsed >= 2_000 || bounded === 99)) {
           await updateClipExportProgress(jobId, bounded, database);
           job.progress = bounded;
+          lastWriteAt = Date.now();
         }
       },
     });
