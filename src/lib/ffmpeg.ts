@@ -24,6 +24,10 @@ export type FfmpegOptions = {
   // aborts the run: the process is killed and the promise rejects
   signal?: AbortSignal;
   onStdout?: (line: string) => void;
+  // kills the run after this much silence; resets on activity
+  stallTimeoutMs?: number;
+  // decides which stdout line counts as activity; default any chunk
+  isActivity?: (line: string) => boolean;
 };
 
 const abortError = () => Object.assign(new Error("ffmpeg run aborted"), { name: "AbortError" });
@@ -47,6 +51,7 @@ export const runFfmpegBounded = (
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(stallTimer);
       options.signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve({ stdout, nonMonotonous });
@@ -62,6 +67,18 @@ export const runFfmpegBounded = (
       timeoutMs,
     );
 
+    // stall watchdog: only armed when the caller asks for one
+    let stallTimer: ReturnType<typeof setTimeout>;
+    const armStall = () => {
+      if (!options.stallTimeoutMs) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(
+        () => kill(new Error(`${command} stalled: no activity for ${options.stallTimeoutMs}ms and was killed`)),
+        options.stallTimeoutMs,
+      );
+    };
+    armStall();
+
     // an abort is a normal outcome for a cancelled export, not a fault
     const onAbort = () => kill(abortError());
     if (options.signal?.aborted) {
@@ -74,10 +91,17 @@ export const runFfmpegBounded = (
       const text = chunk.toString();
       if (settled) return;
       stdout += text.slice(0, STDOUT_CAP - stdout.length);
-      if (!options.onStdout) return;
+      // no line callback: any chunk still counts as activity
+      if (!options.onStdout && !options.isActivity) {
+        armStall();
+        return;
+      }
       const lines = (stdoutPending + text).split(/\r?\n/);
       stdoutPending = (lines.pop() ?? "").slice(-STDERR_TAIL);
-      for (const line of lines) options.onStdout(line);
+      for (const line of lines) {
+        if (options.isActivity ? options.isActivity(line) : true) armStall();
+        options.onStdout?.(line);
+      }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
@@ -87,7 +111,10 @@ export const runFfmpegBounded = (
 
     child.on("error", (error) => settle(error));
     child.on("close", (code) => {
-      if (!settled && stdoutPending) options.onStdout?.(stdoutPending);
+      if (!settled && stdoutPending) {
+        if (options.isActivity ? options.isActivity(stdoutPending) : true) armStall();
+        options.onStdout?.(stdoutPending);
+      }
       code === 0 ? settle() : settle(new Error(`${command} exited ${code}: ${stderr}`));
     });
   });
