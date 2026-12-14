@@ -101,9 +101,6 @@ export type ProjectDashboardItem = {
   totalAssets: number;
   totalComponents: number;
   totalItems: number;
-  completedItems: number;
-  pendingItems: number;
-  overallProgress: number;
 };
 
 export type CreateProjectInput = {
