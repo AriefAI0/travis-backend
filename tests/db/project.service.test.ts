@@ -136,7 +136,7 @@ describe("project.service", () => {
     expect(dashboard[0]!.projectId).toBe(project1!.projectId);
   });
 
-  it("counts progress from stopped results, not from targets alone", async () => {
+  it("counts hierarchy totals without completion data", async () => {
     const projectRecord = await createProject({ title: "Progress Project" }, caller(), testDb);
     const projectId = projectRecord!.projectId;
 
@@ -150,49 +150,12 @@ describe("project.service", () => {
       .values({ taskGroupId: group.taskGroupId, code: "101" })
       .returning()
       .then((rows) => rows[0]!);
-    const componentA = await testDb
+    await testDb
       .insert(schema.description)
-      .values({ taskCodeId: taskCode.taskCodeId, label: "A" })
-      .returning()
-      .then((rows) => rows[0]!);
-    const componentB = await testDb
+      .values({ taskCodeId: taskCode.taskCodeId, label: "A" });
+    await testDb
       .insert(schema.description)
-      .values({ taskCodeId: taskCode.taskCodeId, label: "B" })
-      .returning()
-      .then((rows) => rows[0]!);
-    const sessionRecord = await testDb
-      .insert(schema.session)
-      .values({ projectId, displayNumber: 1 })
-      .returning()
-      .then((rows) => rows[0]!);
-    const form = await testDb
-      .insert(schema.inspectionForm)
-      .values({ projectId, inspectionTypeCode: "GVI", version: 1 })
-      .returning()
-      .then((rows) => rows[0]!);
-
-    // A is stopped (has an end anchor) so it counts; B is still open.
-    await testDb.insert(schema.result).values({
-      projectId,
-      sessionId: sessionRecord.sessionId,
-      inspectionTypeCode: "GVI",
-      descriptionId: componentA.descriptionId,
-      layer: 1,
-      masterStartMs: 0,
-      masterEndMs: 5000,
-      displayNumber: 1,
-      inspectionFormId: form.inspectionFormId,
-    });
-    await testDb.insert(schema.result).values({
-      projectId,
-      sessionId: sessionRecord.sessionId,
-      inspectionTypeCode: "GVI",
-      descriptionId: componentB.descriptionId,
-      layer: 2,
-      masterStartMs: 0,
-      displayNumber: 2,
-      inspectionFormId: form.inspectionFormId,
-    });
+      .values({ taskCodeId: taskCode.taskCodeId, label: "B" });
 
     const dashboard = await listDashboard(caller(), testDb);
     const row = dashboard.find((entry) => entry.projectId === projectId);
@@ -201,9 +164,9 @@ describe("project.service", () => {
     expect(row!.totalAssets).toBe(1); // task groups
     expect(row!.totalComponents).toBe(1); // task codes
     expect(row!.totalItems).toBe(2); // inspectable targets
-    expect(row!.completedItems).toBe(1);
-    expect(row!.overallProgress).toBe(50);
-    expect(row!.pendingItems).toBe(1);
+    expect(row).not.toHaveProperty("completedItems");
+    expect(row).not.toHaveProperty("pendingItems");
+    expect(row).not.toHaveProperty("overallProgress");
   });
 
   it("gets project by id", async () => {
