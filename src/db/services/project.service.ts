@@ -26,23 +26,12 @@ export type ProjectDashboardItem = {
   totalAssets: number;
   totalComponents: number;
   totalItems: number;
-  completedItems: number;
-  pendingItems: number;
-  overallProgress: number;
 };
 
 export type CreateProjectInput = {
   title: string;
   description?: string | null;
   documentId?: string | null;
-};
-
-const calculateProgress = (completedItems: number, totalItems: number) => {
-  if (totalItems === 0) {
-    return 0;
-  }
-
-  return Math.round((completedItems / totalItems) * 100);
 };
 
 const normalizeOptionalText = (value?: string | null) => {
@@ -159,9 +148,6 @@ export const listDashboard = async (
     totalAssets: row.totalAssets,
     totalComponents: row.totalComponents,
     totalItems: row.totalItems,
-    completedItems: row.completedItems,
-    pendingItems: row.totalItems - row.completedItems,
-    overallProgress: calculateProgress(row.completedItems, row.totalItems),
   }));
 };
 

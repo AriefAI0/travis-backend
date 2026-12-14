@@ -5,14 +5,12 @@ import {
   description,
   partCode,
   project,
-  result,
   taskCode,
   taskGroup,
   type,
 } from "../schema";
 
-// Field names are kept from the item-model era so the app contract holds; the
-// counts now describe the task tree: groups, task codes, targets, done targets.
+// counts describe the task tree: groups, task codes, targets.
 export type ProjectDashboardRow = {
   projectId: number;
   displayNumber: number;
@@ -22,7 +20,6 @@ export type ProjectDashboardRow = {
   totalAssets: number;
   totalComponents: number;
   totalItems: number;
-  completedItems: number;
 };
 
 export const createProjectRecord = async (
@@ -108,7 +105,7 @@ export const lockProjectRow = async (projectId: number, database: DbOrTx) => {
     .for("update");
 };
 
-// flow: tree counts > target counts > finished-target counts > merge by project
+// flow: tree counts > target counts > merge by project
 // Only the project list is org-filtered; every count joins on projectId, so it
 // is scoped by construction.
 export const listProjectDashboardRows = async (
@@ -164,19 +161,6 @@ export const listProjectDashboardRows = async (
       .innerJoin(taskCode, eq(taskCode.taskCodeId, description.taskCodeId))
       .innerJoin(taskGroup, eq(taskGroup.taskGroupId, taskCode.taskGroupId))
       .groupBy(taskGroup.projectId),
-
-    // a target counts as done once it has a finished (stopped) inspection;
-    // drafts never count until submit
-    database
-      .select({
-        projectId: result.projectId,
-        value: count(
-          sql`count(distinct (coalesce(${result.descriptionId}, -1), coalesce(${result.partCodeId}, -1)))`,
-        ),
-      })
-      .from(result)
-      .where(and(isNotNull(result.masterEndMs), eq(result.isDraft, false)))
-      .groupBy(result.projectId),
   ]);
 
   const asMap = (rows: Array<{ projectId: number; value: number }>): Map<number, number> =>
@@ -185,7 +169,6 @@ export const listProjectDashboardRows = async (
   const codeCounts = asMap(codes);
   const componentCounts = asMap(components);
   const componentCodeCounts = asMap(codesPerBranch);
-  const finishedCounts = asMap(finished);
 
   return projects.map((row) => ({
     projectId: row.projectId,
@@ -197,7 +180,6 @@ export const listProjectDashboardRows = async (
     totalComponents: codeCounts.get(row.projectId) ?? 0,
     totalItems:
       (componentCounts.get(row.projectId) ?? 0) + (componentCodeCounts.get(row.projectId) ?? 0),
-    completedItems: finishedCounts.get(row.projectId) ?? 0,
   }));
 };
 
